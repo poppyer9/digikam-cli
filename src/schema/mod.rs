@@ -72,25 +72,15 @@ pub fn resolve_album_root_path(
 }
 
 pub fn count_visible_duplicates(conn: &Connection) -> Result<(i64, i64), CliError> {
-    let groups: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM (
-            SELECT 1 FROM Images
-            WHERE uniqueHash IS NOT NULL AND uniqueHash != '' AND status = 1
-            GROUP BY uniqueHash, fileSize
-            HAVING COUNT(*) > 1
-        )",
-        [],
-        |r| r.get(0),
-    )?;
-    let items: i64 = conn.query_row(
-        "SELECT COALESCE(SUM(cnt), 0) FROM (
+    let (groups, items): (i64, i64) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(cnt), 0) FROM (
             SELECT COUNT(*) AS cnt FROM Images
             WHERE uniqueHash IS NOT NULL AND uniqueHash != '' AND status = 1
             GROUP BY uniqueHash, fileSize
             HAVING COUNT(*) > 1
         )",
         [],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     Ok((groups, items))
 }

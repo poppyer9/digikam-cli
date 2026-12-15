@@ -657,3 +657,119 @@ fn query_include_obsolete_handles_null_album_and_albums_ndjson_includes_roots() 
         .iter()
         .any(|r| r["kind"] == "album" && r["relative_path"] == "/2026/tokyo"));
 }
+
+#[test]
+fn query_duplicates_handles_obsolete_null_size_and_scales_linearly() {
+    let tmp = TempDir::new().unwrap();
+    let db = tmp.path().join("digikam4.db");
+    let db_str = db.to_str().unwrap();
+
+    let (code, _out, stderr) = run_cli(&["--db", db_str, "init"]);
+    assert_eq!(code, 0, "init failed: stderr={stderr}");
+
+    {
+        let mut conn = Connection::open(&db).unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO AlbumRoots (id, label, status, type, identifier, specificPath)
+             VALUES (1, 'root', 0, 1, 'volumeid:?path=/tmp', '/')",
+            [],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO Albums (id, albumRoot, relativePath) VALUES (1, 1, '/bulk')",
+            [],
+        )
+        .unwrap();
+
+        let mut stmt = tx
+            .prepare(
+                "INSERT INTO Images (album, name, status, category, fileSize, uniqueHash)
+                 VALUES (1, ?1, ?2, 1, ?3, ?4)",
+            )
+            .unwrap();
+
+        // 10,000 unique visible rows to guard against O(N^2) correlated-EXISTS regressions
+        for i in 0..10_000_i64 {
+            stmt.execute(rusqlite::params![
+                format!("unique_{i:05}.jpg"),
+                1_i64,
+                10_000 + i,
+                format!("uniqhash_{i:08x}"),
+            ])
+            .unwrap();
+        }
+
+        // 5 exact duplicate pairs (10 visible items)
+        for g in 0..5_i64 {
+            let hash = format!("duphash_{g:04x}");
+            let size = 50_000 + g;
+            stmt.execute(rusqlite::params![format!("dup_{g}_a.jpg"), 1_i64, size, hash])
+                .unwrap();
+            stmt.execute(rusqlite::params![format!("dup_{g}_b.jpg"), 1_i64, size, hash])
+                .unwrap();
+        }
+
+        // Same hash, different fileSize -> NOT duplicates
+        stmt.execute(rusqlite::params!["diffsize_a.jpg", 1_i64, 1111_i64, "diffsize_hash"])
+            .unwrap();
+        stmt.execute(rusqlite::params!["diffsize_b.jpg", 1_i64, 2222_i64, "diffsize_hash"])
+            .unwrap();
+
+        // Same hash, both fileSize IS NULL -> duplicates (1 group, 2 items)
+        stmt.execute(rusqlite::params!["nullsize_a.jpg", 1_i64, Option::<i64>::None, "nullsize_hash"])
+            .unwrap();
+        stmt.execute(rusqlite::params!["nullsize_b.jpg", 1_i64, Option::<i64>::None, "nullsize_hash"])
+            .unwrap();
+
+        // Visible + obsolete sharing (uniqueHash, fileSize): duplicate only with --include-obsolete
+        stmt.execute(rusqlite::params!["obs_vis.jpg", 1_i64, 7777_i64, "obsolete_pair_hash"])
+            .unwrap();
+        stmt.execute(rusqlite::params!["obs_gone.jpg", 3_i64, 7777_i64, "obsolete_pair_hash"])
+            .unwrap();
+
+        drop(stmt);
+        tx.commit().unwrap();
+    }
+
+    // Default visible duplicates: 5 sized pairs + 1 NULL-size pair = 12 items, fast (linear)
+    let start = std::time::Instant::now();
+    let (code, stdout, stderr) = run_cli(&["--db", db_str, "--json", "query", "--duplicates"]);
+    let elapsed = start.elapsed();
+    assert_eq!(code, 0, "query --duplicates failed: stderr={stderr}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "query --duplicates on 10k rows took {elapsed:?} (possible O(N^2) regression)"
+    );
+
+    let items: Vec<Value> = serde_json::from_str(&stdout).unwrap();
+    let names: Vec<&str> = items.iter().map(|i| i["name"].as_str().unwrap()).collect();
+    assert_eq!(names.len(), 12, "expected 12 visible duplicate items, got {names:?}");
+    assert!(names.contains(&"nullsize_a.jpg"));
+    assert!(names.contains(&"nullsize_b.jpg"));
+    assert!(!names.contains(&"diffsize_a.jpg"));
+    assert!(!names.contains(&"obs_vis.jpg"));
+
+    // With --include-obsolete: also includes the visible+obsolete pair -> 14 items
+    let (code, stdout, stderr) = run_cli(&[
+        "--db",
+        db_str,
+        "--json",
+        "query",
+        "--duplicates",
+        "--include-obsolete",
+    ]);
+    assert_eq!(code, 0, "query --duplicates --include-obsolete failed: stderr={stderr}");
+    let items_all: Vec<Value> = serde_json::from_str(&stdout).unwrap();
+    let names_all: Vec<&str> = items_all.iter().map(|i| i["name"].as_str().unwrap()).collect();
+    assert_eq!(names_all.len(), 14);
+    assert!(names_all.contains(&"obs_vis.jpg"));
+    assert!(names_all.contains(&"obs_gone.jpg"));
+
+    // stats agrees with visible duplicates: 6 groups, 12 items
+    let (code, stdout, stderr) = run_cli(&["--db", db_str, "--json", "stats"]);
+    assert_eq!(code, 0, "stats failed: stderr={stderr}");
+    let stats: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(stats["duplicate_groups"], 6);
+    assert_eq!(stats["duplicate_items"], 12);
+}

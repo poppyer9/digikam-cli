@@ -932,16 +932,27 @@ where
         clauses.push("ip.latitudeNumber IS NOT NULL AND ip.longitudeNumber IS NOT NULL".to_string());
     }
 
-    if opts.duplicates {
+    let (cte_sql, dup_join_sql) = if opts.duplicates {
         let dup_status = if opts.include_obsolete {
             ""
         } else {
-            " AND i2.status = 1"
+            " AND status = 1"
         };
-        clauses.push(format!(
-            "i.uniqueHash IS NOT NULL AND i.uniqueHash != '' AND EXISTS (SELECT 1 FROM Images i2 WHERE i2.id != i.id AND i2.uniqueHash = i.uniqueHash AND i2.fileSize IS i.fileSize{dup_status})"
-        ));
-    }
+        (
+            format!(
+                "WITH dup_keys AS (
+                    SELECT uniqueHash, fileSize
+                    FROM Images
+                    WHERE uniqueHash IS NOT NULL AND uniqueHash != ''{dup_status}
+                    GROUP BY uniqueHash, fileSize
+                    HAVING COUNT(*) > 1
+                 ) "
+            ),
+            "INNER JOIN dup_keys dk ON i.uniqueHash = dk.uniqueHash AND i.fileSize IS dk.fileSize",
+        )
+    } else {
+        (String::new(), "")
+    };
 
     if opts.untagged {
         let tag_exclusion = non_internal_tag_filter_sql(&internal_ids, "it.tagid");
@@ -970,7 +981,7 @@ where
     };
 
     let sql = format!(
-        "SELECT
+        "{cte_sql}SELECT
             i.id,
             a.albumRoot,
             a.id,
@@ -992,6 +1003,7 @@ where
             ip.latitudeNumber,
             ip.longitudeNumber
          FROM Images i
+         {dup_join_sql}
          LEFT JOIN Albums a ON a.id = i.album
          LEFT JOIN AlbumRoots ar ON ar.id = a.albumRoot
          LEFT JOIN ImageInformation ii ON ii.imageid = i.id
