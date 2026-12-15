@@ -1,7 +1,14 @@
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 use crate::output::OutputFormat;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum MediaFilter {
+    Photos,
+    Videos,
+    All,
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -62,4 +69,42 @@ pub enum Command {
     },
     /// Validate Catalog integrity, schema version, WAL state, orphans, and duplicates
     Doctor,
+    /// Add or incrementally scan a Collection Root
+    Scan {
+        /// Path to the Collection Root directory to scan
+        #[arg(value_name = "ROOT_PATH")]
+        root_path: PathBuf,
+
+        /// Filter media categories to index
+        #[arg(long, value_enum, default_value_t = MediaFilter::All)]
+        media: MediaFilter,
+
+        /// Ignore (modificationDate, fileSize) cache and rescan all items
+        #[arg(long)]
+        full_rescan: bool,
+
+        /// Disable optional exiftool fallback even if installed
+        #[arg(long, conflicts_with = "exiftool_only")]
+        no_exiftool: bool,
+
+        /// Force using exiftool fallback for all items instead of native Rust parsers
+        #[arg(long, conflicts_with = "no_exiftool")]
+        exiftool_only: bool,
+
+        /// Permanently delete Catalog rows for missing files instead of marking status = 3
+        #[arg(long)]
+        prune_missing: bool,
+
+        /// Extra glob patterns to ignore (repeatable)
+        #[arg(long = "ignore", value_name = "GLOB")]
+        ignore: Vec<String>,
+
+        /// Include dotfiles and dot-directories (except .dtrash)
+        #[arg(long)]
+        include_hidden: bool,
+
+        /// Worker thread concurrency for hashing and metadata parsing
+        #[arg(long, value_name = "N")]
+        jobs: Option<usize>,
+    },
 }

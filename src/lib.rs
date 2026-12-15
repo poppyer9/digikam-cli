@@ -2,7 +2,10 @@ pub mod backup;
 pub mod cli;
 pub mod doctor;
 pub mod error;
+pub mod fingerprint;
+pub mod metadata;
 pub mod output;
+pub mod scanner;
 pub mod schema;
 
 use std::ffi::OsString;
@@ -177,6 +180,48 @@ fn dispatch(
                     report.integrity_messages.join("; "),
                 ));
             }
+            Ok(())
+        }
+        Command::Scan {
+            root_path,
+            media,
+            full_rescan,
+            no_exiftool,
+            exiftool_only,
+            prune_missing,
+            ignore,
+            include_hidden,
+            jobs,
+        } => {
+            let db_path = require_db_path(cli)?;
+            let opts = scanner::ScanOptions {
+                db_path,
+                root_path: root_path.clone(),
+                media: *media,
+                full_rescan: *full_rescan,
+                no_exiftool: *no_exiftool,
+                exiftool_only: *exiftool_only,
+                prune_missing: *prune_missing,
+                ignore_globs: ignore.clone(),
+                include_hidden: *include_hidden,
+                jobs: *jobs,
+                force: cli.force,
+            };
+            let report = scanner::run_scan(&opts, stderr)?;
+            write_output(format, cli.quiet, &report, stdout, |out| {
+                writeln!(
+                    out,
+                    "Scanned {} (root #{}): {} albums | +{} added, ~{} updated, ={} skipped, {} obsoleted, {} pruned",
+                    report.root_path,
+                    report.album_root_id,
+                    report.albums_scanned,
+                    report.items_added,
+                    report.items_updated,
+                    report.items_skipped,
+                    report.items_obsoleted,
+                    report.items_pruned,
+                )
+            })?;
             Ok(())
         }
     }
