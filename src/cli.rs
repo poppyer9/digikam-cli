@@ -81,6 +81,10 @@ pub struct Cli {
     #[arg(long, global = true, env = "DIGIKAM_DB", value_name = "PATH")]
     pub db: Option<PathBuf>,
 
+    /// Path to external Operation Journal (defaults to <db>.oplog.jsonl)
+    #[arg(long, global = true, value_name = "PATH")]
+    pub oplog: Option<PathBuf>,
+
     /// Emit structured JSON output
     #[arg(long, global = true, conflicts_with = "ndjson")]
     pub json: bool,
@@ -238,5 +242,202 @@ pub enum Command {
         /// Number of matching Items to skip
         #[arg(long, value_name = "N")]
         offset: Option<usize>,
+    },
+    /// Create, rename, move, add, or remove hierarchical Tags
+    Tag {
+        #[command(subcommand)]
+        action: TagCommand,
+    },
+    /// Batch-set rating (0..5) on one or more Items
+    Rate {
+        /// Rating value (0..5)
+        #[arg(value_name = "RATING", allow_hyphen_values = true)]
+        rating: i64,
+
+        /// Target Item IDs
+        #[arg(value_name = "ID")]
+        ids: Vec<i64>,
+
+        /// Read target Item IDs from stdin (newline, JSON array, or NDJSON)
+        #[arg(long)]
+        ids_from_stdin: bool,
+
+        /// Preview planned changes without modifying the Catalog or Operation Journal
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Create a WAL-safe backup snapshot before committing
+        #[arg(long)]
+        backup: bool,
+    },
+    /// Batch-set pick and/or color labels on one or more Items
+    Label {
+        /// Pick label to assign
+        #[arg(long, value_enum)]
+        pick: Option<CliPickLabel>,
+
+        /// Color label to assign
+        #[arg(long, value_enum)]
+        color: Option<CliColorLabel>,
+
+        /// Target Item IDs
+        #[arg(value_name = "ID")]
+        ids: Vec<i64>,
+
+        /// Read target Item IDs from stdin (newline, JSON array, or NDJSON)
+        #[arg(long)]
+        ids_from_stdin: bool,
+
+        /// Preview planned changes without modifying the Catalog or Operation Journal
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Create a WAL-safe backup snapshot before committing
+        #[arg(long)]
+        backup: bool,
+    },
+    /// Batch-set (or clear with "") caption on one or more Items
+    Caption {
+        /// Caption text (pass "" to clear)
+        #[arg(value_name = "TEXT")]
+        text: String,
+
+        /// Target Item IDs
+        #[arg(value_name = "ID")]
+        ids: Vec<i64>,
+
+        /// Read target Item IDs from stdin (newline, JSON array, or NDJSON)
+        #[arg(long)]
+        ids_from_stdin: bool,
+
+        /// Preview planned changes without modifying the Catalog or Operation Journal
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Create a WAL-safe backup snapshot before committing
+        #[arg(long)]
+        backup: bool,
+    },
+    /// Inspect committed transactions in the Operation Journal newest-first
+    History {
+        /// Maximum number of transactions to show
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+    },
+    /// Reverse a committed transaction from the Operation Journal
+    Undo {
+        /// Transaction ID to reverse
+        #[arg(value_name = "TX_ID", conflicts_with = "last")]
+        tx_id: Option<String>,
+
+        /// Reverse the most recent un-reverted mutation
+        #[arg(long, conflicts_with = "tx_id")]
+        last: bool,
+
+        /// Preview inverse operations without modifying the Catalog or Operation Journal
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Create a WAL-safe backup snapshot before committing
+        #[arg(long)]
+        backup: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TagCommand {
+    /// Create a Tag (and any missing parent Tags along the path)
+    Create {
+        /// Hierarchical Tag path (e.g. Places/Japan/Tokyo)
+        #[arg(value_name = "TAG_PATH")]
+        tag_path: String,
+
+        /// Preview planned changes without modifying the Catalog or Operation Journal
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Create a WAL-safe backup snapshot before committing
+        #[arg(long)]
+        backup: bool,
+    },
+    /// Rename an existing Tag
+    Rename {
+        /// Existing Tag path (e.g. Places/OldName)
+        #[arg(value_name = "OLD_PATH")]
+        old_path: String,
+
+        /// New Tag leaf name (single segment without '/')
+        #[arg(value_name = "NEW_NAME")]
+        new_name: String,
+
+        /// Preview planned changes without modifying the Catalog or Operation Journal
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Create a WAL-safe backup snapshot before committing
+        #[arg(long)]
+        backup: bool,
+    },
+    /// Move a Tag (and its subtree) under another parent Tag (or / for root)
+    Move {
+        /// Existing Tag path to move
+        #[arg(value_name = "TAG_PATH")]
+        tag_path: String,
+
+        /// Target parent Tag path (or / for top-level root)
+        #[arg(long, value_name = "PARENT")]
+        under: String,
+
+        /// Preview planned changes without modifying the Catalog or Operation Journal
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Create a WAL-safe backup snapshot before committing
+        #[arg(long)]
+        backup: bool,
+    },
+    /// Attach a Tag to one or more Items (auto-creating missing Tags in the path)
+    Add {
+        /// Hierarchical Tag path (e.g. Places/Japan/Tokyo)
+        #[arg(value_name = "TAG_PATH")]
+        tag_path: String,
+
+        /// Target Item IDs
+        #[arg(value_name = "ID")]
+        ids: Vec<i64>,
+
+        /// Read target Item IDs from stdin (newline, JSON array, or NDJSON)
+        #[arg(long)]
+        ids_from_stdin: bool,
+
+        /// Preview planned changes without modifying the Catalog or Operation Journal
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Create a WAL-safe backup snapshot before committing
+        #[arg(long)]
+        backup: bool,
+    },
+    /// Detach an existing Tag from one or more Items
+    Remove {
+        /// Hierarchical Tag path
+        #[arg(value_name = "TAG_PATH")]
+        tag_path: String,
+
+        /// Target Item IDs
+        #[arg(value_name = "ID")]
+        ids: Vec<i64>,
+
+        /// Read target Item IDs from stdin (newline, JSON array, or NDJSON)
+        #[arg(long)]
+        ids_from_stdin: bool,
+
+        /// Preview planned changes without modifying the Catalog or Operation Journal
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Create a WAL-safe backup snapshot before committing
+        #[arg(long)]
+        backup: bool,
     },
 }

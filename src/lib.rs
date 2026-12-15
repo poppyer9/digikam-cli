@@ -5,6 +5,7 @@ pub mod doctor;
 pub mod error;
 pub mod fingerprint;
 pub mod metadata;
+pub mod oplog;
 pub mod output;
 pub mod scanner;
 pub mod schema;
@@ -16,7 +17,7 @@ use std::path::PathBuf;
 use clap::Parser;
 use serde::Serialize;
 
-use crate::cli::{Cli, Command};
+use crate::cli::{Cli, Command, TagCommand};
 use crate::error::{exit_code, CliError};
 use crate::output::{write_ndjson_iter, write_ndjson_line, write_output, OutputFormat};
 
@@ -26,7 +27,7 @@ struct JsonError {
     exit_code: i32,
 }
 
-pub fn run<I, T, R, W1, W2>(args: I, _stdin: R, mut stdout: W1, mut stderr: W2) -> i32
+pub fn run<I, T, R, W1, W2>(args: I, mut stdin: R, mut stdout: W1, mut stderr: W2) -> i32
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
@@ -60,7 +61,7 @@ where
     };
 
     let format = cli.output_format();
-    let result = dispatch(&cli, format, &mut stdout, &mut stderr);
+    let result = dispatch(&cli, format, &mut stdin, &mut stdout, &mut stderr);
 
     match result {
         Ok(()) => exit_code::OK,
@@ -94,9 +95,49 @@ enum AlbumsNdjsonRecord<'a> {
     Album(&'a catalog::AlbumEntry),
 }
 
+fn render_mutation_report(
+    format: OutputFormat,
+    quiet: bool,
+    report: &oplog::MutationReport,
+    stdout: &mut dyn Write,
+) -> Result<(), CliError> {
+    if format == OutputFormat::Ndjson {
+        write_ndjson_iter(quiet, &report.ops, stdout)?;
+        return Ok(());
+    }
+    write_output(format, quiet, report, stdout, |out| {
+        let mode = if report.dry_run {
+            "DRY-RUN"
+        } else if report.committed {
+            "COMMITTED"
+        } else {
+            "NO-OP"
+        };
+        writeln!(
+            out,
+            "[{mode}] {} ({} changes{})",
+            report.command,
+            report.changed_count,
+            report
+                .tx_id
+                .as_deref()
+                .map_or_else(String::new, |id| format!(", tx={id}"))
+        )?;
+        if let Some(bak) = &report.backup_path {
+            writeln!(out, "  backup: {bak}")?;
+        }
+        for op in &report.ops {
+            writeln!(out, "  {op:?}")?;
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
 fn dispatch(
     cli: &Cli,
     format: OutputFormat,
+    stdin: &mut dyn Read,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<(), CliError> {
@@ -406,6 +447,201 @@ fn dispatch(
                 Ok(())
             })?;
             Ok(())
+        }
+        Command::Tag { action } => {
+            let db_path = require_db_path(cli)?;
+            let report = match action {
+                TagCommand::Create {
+                    tag_path,
+                    dry_run,
+                    backup,
+                } => {
+                    let opts = catalog::MutationOptions {
+                        custom_oplog: cli.oplog.as_deref(),
+                        dry_run: *dry_run,
+                        backup: *backup,
+                        force: cli.force,
+                    };
+                    catalog::mutate_tag_create(&db_path, tag_path, &opts, stderr)?
+                }
+                TagCommand::Rename {
+                    old_path,
+                    new_name,
+                    dry_run,
+                    backup,
+                } => {
+                    let opts = catalog::MutationOptions {
+                        custom_oplog: cli.oplog.as_deref(),
+                        dry_run: *dry_run,
+                        backup: *backup,
+                        force: cli.force,
+                    };
+                    catalog::mutate_tag_rename(&db_path, old_path, new_name, &opts, stderr)?
+                }
+                TagCommand::Move {
+                    tag_path,
+                    under,
+                    dry_run,
+                    backup,
+                } => {
+                    let opts = catalog::MutationOptions {
+                        custom_oplog: cli.oplog.as_deref(),
+                        dry_run: *dry_run,
+                        backup: *backup,
+                        force: cli.force,
+                    };
+                    catalog::mutate_tag_move(&db_path, tag_path, under, &opts, stderr)?
+                }
+                TagCommand::Add {
+                    tag_path,
+                    ids,
+                    ids_from_stdin,
+                    dry_run,
+                    backup,
+                } => {
+                    let target_ids = catalog::resolve_target_ids(ids, *ids_from_stdin, stdin)?;
+                    let opts = catalog::MutationOptions {
+                        custom_oplog: cli.oplog.as_deref(),
+                        dry_run: *dry_run,
+                        backup: *backup,
+                        force: cli.force,
+                    };
+                    catalog::mutate_tag_add(&db_path, tag_path, &target_ids, &opts, stderr)?
+                }
+                TagCommand::Remove {
+                    tag_path,
+                    ids,
+                    ids_from_stdin,
+                    dry_run,
+                    backup,
+                } => {
+                    let target_ids = catalog::resolve_target_ids(ids, *ids_from_stdin, stdin)?;
+                    let opts = catalog::MutationOptions {
+                        custom_oplog: cli.oplog.as_deref(),
+                        dry_run: *dry_run,
+                        backup: *backup,
+                        force: cli.force,
+                    };
+                    catalog::mutate_tag_remove(&db_path, tag_path, &target_ids, &opts, stderr)?
+                }
+            };
+            render_mutation_report(format, cli.quiet, &report, stdout)
+        }
+        Command::Rate {
+            rating,
+            ids,
+            ids_from_stdin,
+            dry_run,
+            backup,
+        } => {
+            let db_path = require_db_path(cli)?;
+            let target_ids = catalog::resolve_target_ids(ids, *ids_from_stdin, stdin)?;
+            let opts = catalog::MutationOptions {
+                custom_oplog: cli.oplog.as_deref(),
+                dry_run: *dry_run,
+                backup: *backup,
+                force: cli.force,
+            };
+            let report = catalog::mutate_rate(&db_path, *rating, &target_ids, &opts, stderr)?;
+            render_mutation_report(format, cli.quiet, &report, stdout)
+        }
+        Command::Label {
+            pick,
+            color,
+            ids,
+            ids_from_stdin,
+            dry_run,
+            backup,
+        } => {
+            if pick.is_none() && color.is_none() {
+                return Err(CliError::Usage(
+                    "Specify at least one of --pick or --color".to_string(),
+                ));
+            }
+            let db_path = require_db_path(cli)?;
+            let target_ids = catalog::resolve_target_ids(ids, *ids_from_stdin, stdin)?;
+            let opts = catalog::MutationOptions {
+                custom_oplog: cli.oplog.as_deref(),
+                dry_run: *dry_run,
+                backup: *backup,
+                force: cli.force,
+            };
+            let report = catalog::mutate_label(
+                &db_path,
+                (*pick).map(Into::into),
+                (*color).map(Into::into),
+                &target_ids,
+                &opts,
+                stderr,
+            )?;
+            render_mutation_report(format, cli.quiet, &report, stdout)
+        }
+        Command::Caption {
+            text,
+            ids,
+            ids_from_stdin,
+            dry_run,
+            backup,
+        } => {
+            let db_path = require_db_path(cli)?;
+            let target_ids = catalog::resolve_target_ids(ids, *ids_from_stdin, stdin)?;
+            let opts = catalog::MutationOptions {
+                custom_oplog: cli.oplog.as_deref(),
+                dry_run: *dry_run,
+                backup: *backup,
+                force: cli.force,
+            };
+            let report = catalog::mutate_caption(&db_path, text, &target_ids, &opts, stderr)?;
+            render_mutation_report(format, cli.quiet, &report, stdout)
+        }
+        Command::History { limit } => {
+            let db_path = require_db_path(cli)?;
+            let entries = oplog::run_history(&db_path, cli.oplog.as_deref(), *limit)?;
+            if format == OutputFormat::Ndjson {
+                write_ndjson_iter(cli.quiet, &entries, stdout)?;
+                return Ok(());
+            }
+            write_output(format, cli.quiet, &entries, stdout, |out| {
+                if entries.is_empty() {
+                    return writeln!(out, "No transactions recorded.");
+                }
+                for entry in &entries {
+                    let status = entry
+                        .reverted_by
+                        .as_deref()
+                        .map_or_else(|| "active".to_string(), |by| format!("reverted_by={by}"));
+                    writeln!(
+                        out,
+                        "{}  {}  ops={}  {}  [{}]",
+                        entry.tx_id,
+                        entry.timestamp,
+                        entry.ops.len(),
+                        entry.command,
+                        status
+                    )?;
+                }
+                Ok(())
+            })?;
+            Ok(())
+        }
+        Command::Undo {
+            tx_id,
+            last,
+            dry_run,
+            backup,
+        } => {
+            let db_path = require_db_path(cli)?;
+            let report = oplog::run_undo(
+                &db_path,
+                cli.oplog.as_deref(),
+                tx_id.as_deref(),
+                *last,
+                *dry_run,
+                *backup,
+                cli.force,
+                stderr,
+            )?;
+            render_mutation_report(format, cli.quiet, &report, stdout)
         }
     }
 }

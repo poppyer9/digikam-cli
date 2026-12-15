@@ -1,7 +1,8 @@
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use chrono::Utc;
 use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 
@@ -70,4 +71,20 @@ pub fn run_backup(
         integrity_ok,
         schema_version: info.db_version,
     })
+}
+
+pub fn create_pre_mutation_backup(
+    db_path: &Path,
+    stderr: &mut dyn Write,
+) -> Result<PathBuf, CliError> {
+    let stamp = Utc::now().format("%Y%m%dT%H%M%S%.3fZ").to_string();
+    let base = db_path.to_string_lossy();
+    let mut candidate = PathBuf::from(format!("{base}.backup-{stamp}.db"));
+    let mut seq = 1usize;
+    while candidate.exists() {
+        candidate = PathBuf::from(format!("{base}.backup-{stamp}-{seq}.db"));
+        seq += 1;
+    }
+    run_backup(db_path, &candidate, false, stderr)?;
+    Ok(candidate)
 }

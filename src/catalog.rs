@@ -1,16 +1,26 @@
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
-use rusqlite::{params_from_iter, types::Value as SqlValue, Connection, OptionalExtension};
+use rusqlite::{
+    params, params_from_iter, types::Value as SqlValue, Connection, OptionalExtension,
+    TransactionBehavior,
+};
 use serde::Serialize;
 
+use crate::backup::create_pre_mutation_backup;
 use crate::error::CliError;
+use crate::oplog::{
+    append_entry, apply_journal_op, generate_tx_id, resolve_oplog_path, JournalEntry, JournalOp,
+    MutationReport,
+};
 use crate::schema::seed::{
     COLOR_LABEL_TAGS, INTERNAL_TAGS_ROOT, INTERNAL_TAG_PROPERTY, PICK_LABEL_TAGS,
 };
-use crate::schema::{count_visible_duplicates, open_for_read, resolve_album_root_path};
+use crate::schema::{
+    count_visible_duplicates, open_for_read, open_for_write, resolve_album_root_path,
+};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CollectionRootEntry {
@@ -1078,4 +1088,879 @@ pub fn query_items(
         Ok(())
     })?;
     Ok(items)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MutationOptions<'a> {
+    pub custom_oplog: Option<&'a Path>,
+    pub dry_run: bool,
+    pub backup: bool,
+    pub force: bool,
+}
+
+fn extract_id_from_json_value(val: &serde_json::Value) -> Result<i64, CliError> {
+    let id = match val {
+        serde_json::Value::Number(n) => n.as_i64(),
+        serde_json::Value::Object(map) => map.get("id").and_then(|v| v.as_i64()),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        CliError::Usage(format!(
+            "Invalid ID entry in stdin JSON (expected integer or object with integer 'id'): {val}"
+        ))
+    })?;
+    if id <= 0 {
+        return Err(CliError::Usage(format!(
+            "Invalid item ID {id} from stdin (must be positive)"
+        )));
+    }
+    Ok(id)
+}
+
+pub fn parse_ids_from_stdin(stdin: &mut dyn Read) -> Result<Vec<i64>, CliError> {
+    let mut raw = String::new();
+    stdin.read_to_string(&mut raw)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut ids = Vec::new();
+    if trimmed.starts_with('[') {
+        let parsed: Vec<serde_json::Value> = serde_json::from_str(trimmed).map_err(|e| {
+            CliError::Usage(format!("Failed to parse JSON ID array from stdin: {e}"))
+        })?;
+        for item in &parsed {
+            ids.push(extract_id_from_json_value(item)?);
+        }
+        return Ok(ids);
+    }
+
+    if trimmed.starts_with('{') {
+        // Could be NDJSON lines of objects or a single pretty-printed JSON object.
+        if let Ok(single_obj) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            if single_obj.is_object() {
+                ids.push(extract_id_from_json_value(&single_obj)?);
+                return Ok(ids);
+            }
+        }
+        for (idx, line) in trimmed.lines().enumerate() {
+            let line_trim = line.trim();
+            if line_trim.is_empty() {
+                continue;
+            }
+            let val: serde_json::Value = serde_json::from_str(line_trim).map_err(|e| {
+                CliError::Usage(format!(
+                    "Failed to parse NDJSON item at stdin line {}: {e}",
+                    idx + 1
+                ))
+            })?;
+            ids.push(extract_id_from_json_value(&val)?);
+        }
+        return Ok(ids);
+    }
+
+    for token in trimmed.split_whitespace() {
+        let id: i64 = token.parse().map_err(|_| {
+            CliError::Usage(format!(
+                "Invalid item ID '{token}' from stdin (expected positive integer)"
+            ))
+        })?;
+        if id <= 0 {
+            return Err(CliError::Usage(format!(
+                "Invalid item ID {id} from stdin (must be positive)"
+            )));
+        }
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+pub fn resolve_target_ids(
+    positional_ids: &[i64],
+    ids_from_stdin: bool,
+    stdin: &mut dyn Read,
+) -> Result<Vec<i64>, CliError> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for &id in positional_ids {
+        if id <= 0 {
+            return Err(CliError::Usage(format!(
+                "Invalid item ID {id} (must be positive)"
+            )));
+        }
+        if seen.insert(id) {
+            out.push(id);
+        }
+    }
+    if ids_from_stdin {
+        for id in parse_ids_from_stdin(stdin)? {
+            if seen.insert(id) {
+                out.push(id);
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err(CliError::Usage(
+            "No item IDs provided; pass positional IDs or --ids-from-stdin".to_string(),
+        ));
+    }
+    Ok(out)
+}
+
+fn validate_items_exist(conn: &Connection, item_ids: &[i64]) -> Result<(), CliError> {
+    let mut stmt = conn.prepare("SELECT 1 FROM Images WHERE id = ?1")?;
+    for &id in item_ids {
+        let exists: Option<i64> = stmt.query_row([id], |r| r.get(0)).optional()?;
+        if exists.is_none() {
+            return Err(CliError::NotFound(format!(
+                "Item #{id} not found in Catalog"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn finalize_tx_mutation<P, E>(
+    db_path: &Path,
+    opts: &MutationOptions<'_>,
+    command: String,
+    target_items: usize,
+    preflight: P,
+    execute_in_tx: E,
+    stderr: &mut dyn Write,
+) -> Result<MutationReport, CliError>
+where
+    P: FnOnce(&Connection) -> Result<Vec<JournalOp>, CliError>,
+    E: FnOnce(&rusqlite::Transaction<'_>, Vec<JournalOp>) -> Result<Vec<JournalOp>, CliError>,
+{
+    let (mut conn, _) = open_for_write(db_path, opts.force)?;
+    let oplog_path = resolve_oplog_path(db_path, opts.custom_oplog);
+    let planned_ops = preflight(&conn)?;
+
+    if opts.dry_run || planned_ops.is_empty() {
+        return Ok(MutationReport {
+            db_path: db_path.display().to_string(),
+            oplog_path: oplog_path.display().to_string(),
+            command,
+            dry_run: opts.dry_run,
+            committed: false,
+            tx_id: None,
+            backup_path: None,
+            target_items,
+            changed_count: planned_ops.len(),
+            ops: planned_ops,
+        });
+    }
+
+    let backup_path = if opts.backup {
+        Some(
+            create_pre_mutation_backup(db_path, stderr)?
+                .display()
+                .to_string(),
+        )
+    } else {
+        None
+    };
+
+    let committed_ops = {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ops = execute_in_tx(&tx, planned_ops)?;
+        tx.commit()?;
+        ops
+    };
+
+    let tx_id = generate_tx_id();
+    let entry = JournalEntry {
+        tx_id: tx_id.clone(),
+        timestamp: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        command: command.clone(),
+        reverted_by: None,
+        reverts_tx_id: None,
+        ops: committed_ops.clone(),
+    };
+    append_entry(&oplog_path, &entry)?;
+
+    Ok(MutationReport {
+        db_path: db_path.display().to_string(),
+        oplog_path: oplog_path.display().to_string(),
+        command,
+        dry_run: false,
+        committed: true,
+        tx_id: Some(tx_id),
+        backup_path,
+        target_items,
+        changed_count: committed_ops.len(),
+        ops: committed_ops,
+    })
+}
+
+fn finalize_mutation(
+    db_path: &Path,
+    opts: &MutationOptions<'_>,
+    command: String,
+    target_items: usize,
+    plan_ops: impl FnOnce(&Connection) -> Result<Vec<JournalOp>, CliError>,
+    stderr: &mut dyn Write,
+) -> Result<MutationReport, CliError> {
+    finalize_tx_mutation(
+        db_path,
+        opts,
+        command,
+        target_items,
+        plan_ops,
+        |tx, ops| {
+            for op in &ops {
+                apply_journal_op(tx, op)?;
+            }
+            Ok(ops)
+        },
+        stderr,
+    )
+}
+
+pub fn mutate_rate(
+    db_path: &Path,
+    rating: i64,
+    item_ids: &[i64],
+    opts: &MutationOptions<'_>,
+    stderr: &mut dyn Write,
+) -> Result<MutationReport, CliError> {
+    if !(0..=5).contains(&rating) {
+        return Err(CliError::Usage(format!(
+            "Invalid rating {rating} (must be between 0 and 5)"
+        )));
+    }
+    if item_ids.is_empty() {
+        return Err(CliError::Usage(
+            "No item IDs provided; pass positional IDs or --ids-from-stdin".to_string(),
+        ));
+    }
+
+    let command = format!("rate {rating}");
+    finalize_mutation(
+        db_path,
+        opts,
+        command,
+        item_ids.len(),
+        |conn| {
+            validate_items_exist(conn, item_ids)?;
+            let mut stmt =
+                conn.prepare("SELECT rating FROM ImageInformation WHERE imageid = ?1")?;
+            let mut ops = Vec::new();
+            for &item_id in item_ids {
+                let before: Option<i64> = stmt
+                    .query_row([item_id], |r| r.get::<_, Option<i64>>(0))
+                    .optional()?
+                    .flatten();
+                if before != Some(rating) {
+                    ops.push(JournalOp::SetRating {
+                        item_id,
+                        before,
+                        after: Some(rating),
+                    });
+                }
+            }
+            Ok(ops)
+        },
+        stderr,
+    )
+}
+
+fn plan_exclusive_label_ops(
+    item_id: i64,
+    current_tags: &HashSet<i64>,
+    group_ids: &HashMap<String, i64>,
+    group_names: &[&str],
+    target_name: &str,
+    ops: &mut Vec<JournalOp>,
+) -> Result<(), CliError> {
+    let target_id = *group_ids.get(target_name).ok_or_else(|| {
+        CliError::NotFound(format!(
+            "Internal label tag '{INTERNAL_TAGS_ROOT}/{target_name}' missing from Catalog"
+        ))
+    })?;
+
+    for &name in group_names {
+        if let Some(&tid) = group_ids.get(name) {
+            if tid != target_id && current_tags.contains(&tid) {
+                ops.push(JournalOp::RemoveTag {
+                    item_id,
+                    tag_id: tid,
+                    tag_path: format!("{INTERNAL_TAGS_ROOT}/{name}"),
+                });
+            }
+        }
+    }
+    if !current_tags.contains(&target_id) {
+        ops.push(JournalOp::AddTag {
+            item_id,
+            tag_id: target_id,
+            tag_path: format!("{INTERNAL_TAGS_ROOT}/{target_name}"),
+        });
+    }
+    Ok(())
+}
+
+pub fn mutate_label(
+    db_path: &Path,
+    pick: Option<PickLabelFilter>,
+    color: Option<ColorLabelFilter>,
+    item_ids: &[i64],
+    opts: &MutationOptions<'_>,
+    stderr: &mut dyn Write,
+) -> Result<MutationReport, CliError> {
+    if pick.is_none() && color.is_none() {
+        return Err(CliError::Usage(
+            "Specify at least one of --pick or --color".to_string(),
+        ));
+    }
+    if item_ids.is_empty() {
+        return Err(CliError::Usage(
+            "No item IDs provided; pass positional IDs or --ids-from-stdin".to_string(),
+        ));
+    }
+
+    let mut parts = vec!["label".to_string()];
+    if let Some(p) = pick {
+        parts.push(format!("--pick {}", p.tag_name()));
+    }
+    if let Some(c) = color {
+        parts.push(format!("--color {}", c.tag_name()));
+    }
+    let command = parts.join(" ");
+
+    finalize_mutation(
+        db_path,
+        opts,
+        command,
+        item_ids.len(),
+        |conn| {
+            validate_items_exist(conn, item_ids)?;
+            let pick_ids = if pick.is_some() {
+                find_internal_tag_ids_by_names(conn, PICK_LABEL_TAGS)?
+            } else {
+                HashMap::new()
+            };
+            let color_ids = if color.is_some() {
+                find_internal_tag_ids_by_names(conn, COLOR_LABEL_TAGS)?
+            } else {
+                HashMap::new()
+            };
+
+            let mut tag_stmt = conn.prepare("SELECT tagid FROM ImageTags WHERE imageid = ?1")?;
+            let mut ops = Vec::new();
+            for &item_id in item_ids {
+                let current_tags: HashSet<i64> = tag_stmt
+                    .query_map([item_id], |r| r.get::<_, i64>(0))?
+                    .collect::<Result<HashSet<_>, _>>()?;
+
+                if let Some(p) = pick {
+                    plan_exclusive_label_ops(
+                        item_id,
+                        &current_tags,
+                        &pick_ids,
+                        PICK_LABEL_TAGS,
+                        p.tag_name(),
+                        &mut ops,
+                    )?;
+                }
+                if let Some(c) = color {
+                    plan_exclusive_label_ops(
+                        item_id,
+                        &current_tags,
+                        &color_ids,
+                        COLOR_LABEL_TAGS,
+                        c.tag_name(),
+                        &mut ops,
+                    )?;
+                }
+            }
+            Ok(ops)
+        },
+        stderr,
+    )
+}
+
+pub fn mutate_caption(
+    db_path: &Path,
+    text: &str,
+    item_ids: &[i64],
+    opts: &MutationOptions<'_>,
+    stderr: &mut dyn Write,
+) -> Result<MutationReport, CliError> {
+    if item_ids.is_empty() {
+        return Err(CliError::Usage(
+            "No item IDs provided; pass positional IDs or --ids-from-stdin".to_string(),
+        ));
+    }
+
+    let after = if text.is_empty() {
+        None
+    } else {
+        Some(text.to_string())
+    };
+    let command = if text.is_empty() {
+        "caption \"\"".to_string()
+    } else {
+        format!("caption {text:?}")
+    };
+
+    finalize_mutation(
+        db_path,
+        opts,
+        command,
+        item_ids.len(),
+        |conn| {
+            validate_items_exist(conn, item_ids)?;
+            let mut stmt = conn.prepare(
+                "SELECT comment FROM ImageComments
+                 WHERE imageid = ?1 AND type = 1 AND language = 'x-default' AND author = ''",
+            )?;
+            let mut ops = Vec::new();
+            for &item_id in item_ids {
+                let before: Option<String> = stmt
+                    .query_row([item_id], |r| r.get::<_, Option<String>>(0))
+                    .optional()?
+                    .flatten();
+                if before != after {
+                    ops.push(JournalOp::SetCaption {
+                        item_id,
+                        before,
+                        after: after.clone(),
+                    });
+                }
+            }
+            Ok(ops)
+        },
+        stderr,
+    )
+}
+
+fn parse_tag_segments(raw: &str) -> Result<Vec<&str>, CliError> {
+    let segments: Vec<&str> = raw
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segments.is_empty() {
+        return Err(CliError::Usage("Tag path cannot be empty".to_string()));
+    }
+    if segments[0] == INTERNAL_TAGS_ROOT {
+        return Err(CliError::Usage(format!(
+            "Cannot modify internal tag hierarchy '{INTERNAL_TAGS_ROOT}'; use `label` instead"
+        )));
+    }
+    Ok(segments)
+}
+
+struct TagPathPlan {
+    existing_leaf_id: Option<i64>,
+    missing_segments: Vec<(i64, String, String)>,
+    normalized_path: String,
+}
+
+fn plan_tag_path(conn: &Connection, segments: &[&str]) -> Result<TagPathPlan, CliError> {
+    let normalized_path = segments.join("/");
+    let mut pid = 0i64;
+    let mut built = Vec::new();
+    let mut still_existing = true;
+    let mut missing_segments = Vec::new();
+
+    for &seg in segments {
+        built.push(seg);
+        let full_seg_path = built.join("/");
+        if still_existing {
+            let existing: Option<i64> = conn
+                .query_row(
+                    "SELECT id FROM Tags WHERE COALESCE(pid, 0) = ?1 AND name = ?2",
+                    params![pid, seg],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(id) = existing {
+                pid = id;
+                continue;
+            }
+            still_existing = false;
+            missing_segments.push((pid, seg.to_string(), full_seg_path));
+            pid = 0;
+        } else {
+            missing_segments.push((0, seg.to_string(), full_seg_path));
+        }
+    }
+
+    Ok(TagPathPlan {
+        existing_leaf_id: if still_existing { Some(pid) } else { None },
+        missing_segments,
+        normalized_path,
+    })
+}
+
+fn ensure_tag_path_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    segments: &[&str],
+) -> Result<(i64, Vec<JournalOp>), CliError> {
+    let mut pid = 0i64;
+    let mut built = Vec::new();
+    let mut created_ops = Vec::new();
+
+    for &seg in segments {
+        built.push(seg);
+        let existing: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM Tags WHERE COALESCE(pid, 0) = ?1 AND name = ?2",
+                params![pid, seg],
+                |r| r.get(0),
+            )
+            .optional()?;
+        pid = if let Some(id) = existing {
+            id
+        } else {
+            tx.execute(
+                "INSERT INTO Tags (pid, name) VALUES (?1, ?2)",
+                params![pid, seg],
+            )?;
+            let new_id = tx.last_insert_rowid();
+            created_ops.push(JournalOp::TagCreate {
+                tag_id: new_id,
+                pid,
+                name: seg.to_string(),
+                path: built.join("/"),
+            });
+            new_id
+        };
+    }
+
+    Ok((pid, created_ops))
+}
+
+pub fn mutate_tag_create(
+    db_path: &Path,
+    tag_path: &str,
+    opts: &MutationOptions<'_>,
+    stderr: &mut dyn Write,
+) -> Result<MutationReport, CliError> {
+    let segments = parse_tag_segments(tag_path)?;
+    let normalized = segments.join("/");
+    let command = format!("tag create {normalized}");
+
+    finalize_tx_mutation(
+        db_path,
+        opts,
+        command,
+        0,
+        |conn| {
+            let plan = plan_tag_path(conn, &segments)?;
+            if plan.existing_leaf_id.is_some() {
+                return Err(CliError::AlreadyExists(format!(
+                    "Tag '{}' already exists",
+                    plan.normalized_path
+                )));
+            }
+            Ok(plan
+                .missing_segments
+                .into_iter()
+                .map(|(pid, name, path)| JournalOp::TagCreate {
+                    tag_id: 0,
+                    pid,
+                    name,
+                    path,
+                })
+                .collect())
+        },
+        |tx, _| {
+            let (_, created_ops) = ensure_tag_path_in_tx(tx, &segments)?;
+            Ok(created_ops)
+        },
+        stderr,
+    )
+}
+
+pub fn mutate_tag_rename(
+    db_path: &Path,
+    old_path: &str,
+    new_name_raw: &str,
+    opts: &MutationOptions<'_>,
+    stderr: &mut dyn Write,
+) -> Result<MutationReport, CliError> {
+    let segments = parse_tag_segments(old_path)?;
+    let new_name = new_name_raw.trim();
+    if new_name.is_empty() || new_name.contains('/') {
+        return Err(CliError::Usage(format!(
+            "Invalid new tag name '{new_name_raw}' (must be a non-empty single segment without '/')"
+        )));
+    }
+    let normalized = segments.join("/");
+    let command = format!("tag rename {normalized} {new_name}");
+
+    finalize_mutation(
+        db_path,
+        opts,
+        command,
+        0,
+        |conn| {
+            let tag_id = resolve_tag_id_by_path(conn, &normalized)?.ok_or_else(|| {
+                CliError::NotFound(format!("Tag '{normalized}' not found in Catalog"))
+            })?;
+            let (pid, before_name): (i64, String) = conn.query_row(
+                "SELECT COALESCE(pid, 0), name FROM Tags WHERE id = ?1",
+                [tag_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if before_name == new_name {
+                return Ok(Vec::new());
+            }
+            let clash: Option<i64> = conn
+                .query_row(
+                    "SELECT id FROM Tags WHERE COALESCE(pid, 0) = ?1 AND name = ?2 AND id != ?3",
+                    params![pid, new_name, tag_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if clash.is_some() {
+                return Err(CliError::AlreadyExists(format!(
+                    "Sibling tag '{new_name}' already exists under parent #{pid}"
+                )));
+            }
+            Ok(vec![JournalOp::TagRename {
+                tag_id,
+                pid,
+                before_name,
+                after_name: new_name.to_string(),
+            }])
+        },
+        stderr,
+    )
+}
+
+pub fn mutate_tag_move(
+    db_path: &Path,
+    tag_path: &str,
+    under_raw: &str,
+    opts: &MutationOptions<'_>,
+    stderr: &mut dyn Write,
+) -> Result<MutationReport, CliError> {
+    let segments = parse_tag_segments(tag_path)?;
+    let before_path = segments.join("/");
+    let under_trimmed = under_raw.trim();
+    let under_segments = if under_trimmed == "/" {
+        Vec::new()
+    } else {
+        parse_tag_segments(under_trimmed)?
+    };
+    let parent_label = if under_segments.is_empty() {
+        "/".to_string()
+    } else {
+        under_segments.join("/")
+    };
+    let command = format!("tag move {before_path} --under {parent_label}");
+
+    finalize_mutation(
+        db_path,
+        opts,
+        command,
+        0,
+        |conn| {
+            let tag_id = resolve_tag_id_by_path(conn, &before_path)?.ok_or_else(|| {
+                CliError::NotFound(format!("Tag '{before_path}' not found in Catalog"))
+            })?;
+            let (before_pid, name): (i64, String) = conn.query_row(
+                "SELECT COALESCE(pid, 0), name FROM Tags WHERE id = ?1",
+                [tag_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+
+            let after_pid = if under_segments.is_empty() {
+                0
+            } else {
+                resolve_tag_id_by_path(conn, &parent_label)?.ok_or_else(|| {
+                    CliError::NotFound(format!("Parent tag '{parent_label}' not found in Catalog"))
+                })?
+            };
+
+            if after_pid == tag_id {
+                return Err(CliError::Usage(
+                    "Cannot move tag under itself or one of its descendants".to_string(),
+                ));
+            }
+            if after_pid != 0 {
+                let is_descendant: bool = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM TagsTree WHERE id = ?1 AND pid = ?2",
+                        params![after_pid, tag_id],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .map(|n| n > 0)?;
+                if is_descendant {
+                    return Err(CliError::Usage(
+                        "Cannot move tag under itself or one of its descendants".to_string(),
+                    ));
+                }
+            }
+
+            if before_pid == after_pid {
+                return Ok(Vec::new());
+            }
+
+            let clash: Option<i64> = conn
+                .query_row(
+                    "SELECT id FROM Tags WHERE COALESCE(pid, 0) = ?1 AND name = ?2 AND id != ?3",
+                    params![after_pid, name, tag_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if clash.is_some() {
+                return Err(CliError::AlreadyExists(format!(
+                    "Tag '{name}' already exists under '{parent_label}'"
+                )));
+            }
+
+            let after_path = if under_segments.is_empty() {
+                name.clone()
+            } else {
+                format!("{parent_label}/{name}")
+            };
+
+            Ok(vec![JournalOp::TagMove {
+                tag_id,
+                name,
+                before_pid,
+                after_pid,
+                before_path: before_path.clone(),
+                after_path,
+            }])
+        },
+        stderr,
+    )
+}
+
+pub fn mutate_tag_add(
+    db_path: &Path,
+    tag_path: &str,
+    item_ids: &[i64],
+    opts: &MutationOptions<'_>,
+    stderr: &mut dyn Write,
+) -> Result<MutationReport, CliError> {
+    let segments = parse_tag_segments(tag_path)?;
+    if item_ids.is_empty() {
+        return Err(CliError::Usage(
+            "No item IDs provided; pass positional IDs or --ids-from-stdin".to_string(),
+        ));
+    }
+    let normalized = segments.join("/");
+    let command = format!("tag add {normalized}");
+
+    finalize_tx_mutation(
+        db_path,
+        opts,
+        command,
+        item_ids.len(),
+        |conn| {
+            validate_items_exist(conn, item_ids)?;
+            let plan = plan_tag_path(conn, &segments)?;
+            let mut ops: Vec<JournalOp> = plan
+                .missing_segments
+                .into_iter()
+                .map(|(pid, name, path)| JournalOp::TagCreate {
+                    tag_id: 0,
+                    pid,
+                    name,
+                    path,
+                })
+                .collect();
+
+            if let Some(existing_tid) = plan.existing_leaf_id {
+                let mut stmt = conn
+                    .prepare("SELECT 1 FROM ImageTags WHERE imageid = ?1 AND tagid = ?2")?;
+                for &item_id in item_ids {
+                    let already: Option<i64> =
+                        stmt.query_row(params![item_id, existing_tid], |r| r.get(0)).optional()?;
+                    if already.is_none() {
+                        ops.push(JournalOp::AddTag {
+                            item_id,
+                            tag_id: existing_tid,
+                            tag_path: plan.normalized_path.clone(),
+                        });
+                    }
+                }
+            } else {
+                for &item_id in item_ids {
+                    ops.push(JournalOp::AddTag {
+                        item_id,
+                        tag_id: 0,
+                        tag_path: plan.normalized_path.clone(),
+                    });
+                }
+            }
+            Ok(ops)
+        },
+        |tx, _| {
+            let (tag_id, mut ops) = ensure_tag_path_in_tx(tx, &segments)?;
+            let mut check =
+                tx.prepare("SELECT 1 FROM ImageTags WHERE imageid = ?1 AND tagid = ?2")?;
+            let mut insert =
+                tx.prepare("INSERT INTO ImageTags (imageid, tagid) VALUES (?1, ?2)")?;
+            for &item_id in item_ids {
+                let already: Option<i64> =
+                    check.query_row(params![item_id, tag_id], |r| r.get(0)).optional()?;
+                if already.is_none() {
+                    insert.execute(params![item_id, tag_id])?;
+                    ops.push(JournalOp::AddTag {
+                        item_id,
+                        tag_id,
+                        tag_path: normalized.clone(),
+                    });
+                }
+            }
+            Ok(ops)
+        },
+        stderr,
+    )
+}
+
+pub fn mutate_tag_remove(
+    db_path: &Path,
+    tag_path: &str,
+    item_ids: &[i64],
+    opts: &MutationOptions<'_>,
+    stderr: &mut dyn Write,
+) -> Result<MutationReport, CliError> {
+    let segments = parse_tag_segments(tag_path)?;
+    if item_ids.is_empty() {
+        return Err(CliError::Usage(
+            "No item IDs provided; pass positional IDs or --ids-from-stdin".to_string(),
+        ));
+    }
+    let normalized = segments.join("/");
+    let command = format!("tag remove {normalized}");
+
+    finalize_mutation(
+        db_path,
+        opts,
+        command,
+        item_ids.len(),
+        |conn| {
+            validate_items_exist(conn, item_ids)?;
+            let tag_id = resolve_tag_id_by_path(conn, &normalized)?.ok_or_else(|| {
+                CliError::NotFound(format!("Tag '{normalized}' not found in Catalog"))
+            })?;
+            let mut stmt =
+                conn.prepare("SELECT 1 FROM ImageTags WHERE imageid = ?1 AND tagid = ?2")?;
+            let mut ops = Vec::new();
+            for &item_id in item_ids {
+                let present: Option<i64> =
+                    stmt.query_row(params![item_id, tag_id], |r| r.get(0)).optional()?;
+                if present.is_some() {
+                    ops.push(JournalOp::RemoveTag {
+                        item_id,
+                        tag_id,
+                        tag_path: normalized.clone(),
+                    });
+                }
+            }
+            Ok(ops)
+        },
+        stderr,
+    )
 }
