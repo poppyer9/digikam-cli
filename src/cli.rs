@@ -20,6 +20,56 @@ impl From<CliMediaFilter> for crate::scanner::MediaFilter {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliPickLabel {
+    None,
+    Rejected,
+    Pending,
+    Accepted,
+}
+
+impl From<CliPickLabel> for crate::catalog::PickLabelFilter {
+    fn from(value: CliPickLabel) -> Self {
+        match value {
+            CliPickLabel::None => Self::None,
+            CliPickLabel::Rejected => Self::Rejected,
+            CliPickLabel::Pending => Self::Pending,
+            CliPickLabel::Accepted => Self::Accepted,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliColorLabel {
+    None,
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Blue,
+    Magenta,
+    Gray,
+    Black,
+    White,
+}
+
+impl From<CliColorLabel> for crate::catalog::ColorLabelFilter {
+    fn from(value: CliColorLabel) -> Self {
+        match value {
+            CliColorLabel::None => Self::None,
+            CliColorLabel::Red => Self::Red,
+            CliColorLabel::Orange => Self::Orange,
+            CliColorLabel::Yellow => Self::Yellow,
+            CliColorLabel::Green => Self::Green,
+            CliColorLabel::Blue => Self::Blue,
+            CliColorLabel::Magenta => Self::Magenta,
+            CliColorLabel::Gray => Self::Gray,
+            CliColorLabel::Black => Self::Black,
+            CliColorLabel::White => Self::White,
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "digikam-cli",
@@ -116,5 +166,77 @@ pub enum Command {
         /// Worker thread concurrency for hashing and metadata parsing
         #[arg(long, value_name = "N")]
         jobs: Option<usize>,
+    },
+    /// List Collection Roots and Albums with visible item counts
+    Albums,
+    /// List hierarchical Tag paths with visible item counts
+    Tags {
+        /// Include _Digikam_Internal_Tags_ and internal property tags
+        #[arg(long)]
+        all: bool,
+    },
+    /// Show Catalog summary counts by category, albums, tags, ratings, and duplicates
+    Stats,
+    /// Query and filter Catalog Items
+    Query {
+        /// Filter by Album path prefix (e.g. /2026 or /2026/tokyo)
+        #[arg(long, value_name = "PATH_PREFIX")]
+        album: Option<String>,
+
+        /// Filter by hierarchical Tag path (matches descendant tags via TagsTree)
+        #[arg(long, value_name = "TAG_PATH")]
+        tag: Option<String>,
+
+        /// Filter by rating expression (e.g. >=4, 0, 3..5)
+        #[arg(long, value_name = "EXPR", conflicts_with = "unrated")]
+        rating: Option<String>,
+
+        /// Match only unrated Items (rating IS NULL or < 0)
+        #[arg(long, conflicts_with = "rating")]
+        unrated: bool,
+
+        /// Filter by Pick Label
+        #[arg(long, value_enum)]
+        pick: Option<CliPickLabel>,
+
+        /// Filter by Color Label
+        #[arg(long, value_enum)]
+        color: Option<CliColorLabel>,
+
+        /// Filter Items created on or after this date/datetime (YYYY-MM-DD or ISO-8601)
+        #[arg(long, value_name = "DATE")]
+        after: Option<String>,
+
+        /// Filter Items created on or before this date/datetime (YYYY-MM-DD or ISO-8601)
+        #[arg(long, value_name = "DATE")]
+        before: Option<String>,
+
+        /// Filter by camera make or model substring (case-insensitive)
+        #[arg(long, value_name = "SUBSTR")]
+        camera: Option<String>,
+
+        /// Match only Items with GPS coordinates
+        #[arg(long)]
+        has_gps: bool,
+
+        /// Match only Items sharing (uniqueHash, fileSize) with another Item
+        #[arg(long)]
+        duplicates: bool,
+
+        /// Match only Items with no non-internal Tags
+        #[arg(long)]
+        untagged: bool,
+
+        /// Include non-visible Items (e.g. status = 3 obsolete/trashed)
+        #[arg(long)]
+        include_obsolete: bool,
+
+        /// Maximum number of Items to return
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+
+        /// Number of matching Items to skip
+        #[arg(long, value_name = "N")]
+        offset: Option<usize>,
     },
 }

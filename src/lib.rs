@@ -1,4 +1,5 @@
 pub mod backup;
+pub mod catalog;
 pub mod cli;
 pub mod doctor;
 pub mod error;
@@ -221,6 +222,183 @@ fn dispatch(
                     report.items_obsoleted,
                     report.items_pruned,
                 )
+            })?;
+            Ok(())
+        }
+        Command::Albums => {
+            let db_path = require_db_path(cli)?;
+            let report = catalog::list_albums(&db_path, stderr)?;
+            if format == OutputFormat::Ndjson {
+                if !cli.quiet {
+                    for album in &report.albums {
+                        serde_json::to_writer(&mut *stdout, album)
+                            .map_err(std::io::Error::other)?;
+                        writeln!(stdout)?;
+                    }
+                }
+                return Ok(());
+            }
+            write_output(format, cli.quiet, &report, stdout, |out| {
+                writeln!(out, "Collection Roots ({}):", report.collection_roots.len())?;
+                for root in &report.collection_roots {
+                    writeln!(
+                        out,
+                        "  #{}  {}  albums={}  items={}  {}",
+                        root.id,
+                        root.label.as_deref().unwrap_or("-"),
+                        root.album_count,
+                        root.item_count,
+                        root.resolved_path
+                            .as_deref()
+                            .or(root.identifier.as_deref())
+                            .unwrap_or("-"),
+                    )?;
+                }
+                writeln!(out, "Albums ({}):", report.albums.len())?;
+                for album in &report.albums {
+                    writeln!(
+                        out,
+                        "  #{}  root={}  items={}  obsolete={}  {}",
+                        album.id,
+                        album.album_root_id,
+                        album.item_count,
+                        album.obsolete_count,
+                        album.relative_path,
+                    )?;
+                }
+                Ok(())
+            })?;
+            Ok(())
+        }
+        Command::Tags { all } => {
+            let db_path = require_db_path(cli)?;
+            let tags = catalog::list_tags(&db_path, *all, stderr)?;
+            if format == OutputFormat::Ndjson {
+                if !cli.quiet {
+                    for tag in &tags {
+                        serde_json::to_writer(&mut *stdout, tag).map_err(std::io::Error::other)?;
+                        writeln!(stdout)?;
+                    }
+                }
+                return Ok(());
+            }
+            write_output(format, cli.quiet, &tags, stdout, |out| {
+                if tags.is_empty() {
+                    return writeln!(out, "No tags found.");
+                }
+                for tag in &tags {
+                    writeln!(
+                        out,
+                        "  #{}  items={}  subtree={}  {}",
+                        tag.id, tag.item_count, tag.recursive_item_count, tag.path
+                    )?;
+                }
+                Ok(())
+            })?;
+            Ok(())
+        }
+        Command::Stats => {
+            let db_path = require_db_path(cli)?;
+            let report = catalog::get_stats(&db_path, stderr)?;
+            write_output(format, cli.quiet, &report, stdout, |out| {
+                writeln!(out, "Catalog: {}", report.db_path)?;
+                writeln!(
+                    out,
+                    "Items:      {} visible ({} images, {} videos, {} audio, {} other) | {} obsolete",
+                    report.total_items,
+                    report.by_category.images,
+                    report.by_category.videos,
+                    report.by_category.audio,
+                    report.by_category.other,
+                    report.obsolete_items,
+                )?;
+                writeln!(
+                    out,
+                    "Structure:  {} collection roots | {} albums | {} tags ({} internal)",
+                    report.collection_roots, report.albums, report.tags, report.internal_tags
+                )?;
+                writeln!(
+                    out,
+                    "Curation:   {} rated, {} unrated | {} tagged, {} untagged",
+                    report.rated_items,
+                    report.unrated_items,
+                    report.tagged_items,
+                    report.untagged_items
+                )?;
+                writeln!(
+                    out,
+                    "Duplicates: {} groups ({} items)",
+                    report.duplicate_groups, report.duplicate_items
+                )?;
+                Ok(())
+            })?;
+            Ok(())
+        }
+        Command::Query {
+            album,
+            tag,
+            rating,
+            unrated,
+            pick,
+            color,
+            after,
+            before,
+            camera,
+            has_gps,
+            duplicates,
+            untagged,
+            include_obsolete,
+            limit,
+            offset,
+        } => {
+            let db_path = require_db_path(cli)?;
+            let opts = catalog::QueryOptions {
+                album: album.clone(),
+                tag: tag.clone(),
+                rating: rating.clone(),
+                unrated: *unrated,
+                pick: (*pick).map(Into::into),
+                color: (*color).map(Into::into),
+                after: after.clone(),
+                before: before.clone(),
+                camera: camera.clone(),
+                has_gps: *has_gps,
+                duplicates: *duplicates,
+                untagged: *untagged,
+                include_obsolete: *include_obsolete,
+                limit: *limit,
+                offset: *offset,
+            };
+            let items = catalog::query_items(&db_path, &opts, stderr)?;
+            if format == OutputFormat::Ndjson {
+                if !cli.quiet {
+                    for item in &items {
+                        serde_json::to_writer(&mut *stdout, item).map_err(std::io::Error::other)?;
+                        writeln!(stdout)?;
+                    }
+                }
+                return Ok(());
+            }
+            write_output(format, cli.quiet, &items, stdout, |out| {
+                if items.is_empty() {
+                    return writeln!(out, "No matching items.");
+                }
+                for item in &items {
+                    let rating_str = item
+                        .rating
+                        .map_or_else(|| "-".to_string(), |r| r.to_string());
+                    let tags_str = if item.tags.is_empty() {
+                        "-".to_string()
+                    } else {
+                        item.tags.join(",")
+                    };
+                    writeln!(
+                        out,
+                        "#{}  {}  {}  rating={}  pick={}  color={}  tags={}",
+                        item.id, item.album, item.name, rating_str, item.pick, item.color, tags_str
+                    )?;
+                }
+                Ok(())
             })?;
             Ok(())
         }
