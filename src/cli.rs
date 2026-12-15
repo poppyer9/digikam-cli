@@ -435,6 +435,48 @@ pub enum Command {
         #[command(flatten)]
         mutation: MutationFlags,
     },
+    /// Move one or more Items (and paired .xmp Sidecars) to another Album on disk and in Catalog
+    Move {
+        /// Destination Album path (e.g. /2025/tokyo or /Trash)
+        #[arg(long, value_name = "ALBUM_PATH", conflicts_with = "manifest")]
+        to: Option<String>,
+
+        /// JSON manifest file path (or '-' for stdin): [{"id": 101, "album": "/2025/tokyo"}, ...]
+        #[arg(long, value_name = "FILE_OR_STDIN", conflicts_with_all = ["to", "ids", "ids_from_stdin"])]
+        manifest: Option<String>,
+
+        /// Create missing destination Album directories on disk and in Catalog
+        #[arg(long)]
+        create_album: bool,
+
+        /// Target Item IDs
+        #[arg(value_name = "ID")]
+        ids: Vec<i64>,
+
+        /// Read target Item IDs from stdin (newline, JSON array, or NDJSON)
+        #[arg(long)]
+        ids_from_stdin: bool,
+
+        #[command(flatten)]
+        mutation: MutationFlags,
+    },
+    /// Rename an Item (or batch-rename via JSON --manifest) on disk and in Catalog
+    Rename {
+        /// Target Item ID (for single-item rename)
+        #[arg(value_name = "ID", requires = "new_name", conflicts_with = "manifest")]
+        id: Option<i64>,
+
+        /// New filename (single segment without '/')
+        #[arg(value_name = "NEW_NAME", requires = "id", conflicts_with = "manifest")]
+        new_name: Option<String>,
+
+        /// JSON manifest file path (or '-' for stdin): [{"id": 101, "name": "2025-05-01.jpg"}, ...]
+        #[arg(long, value_name = "FILE_OR_STDIN", conflicts_with_all = ["id", "new_name"])]
+        manifest: Option<String>,
+
+        #[command(flatten)]
+        mutation: MutationFlags,
+    },
 }
 
 #[derive(Debug, Subcommand)]

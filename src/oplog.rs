@@ -87,6 +87,12 @@ pub struct RelocateRootState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidecarMove {
+    pub src_path: String,
+    pub dst_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum JournalOp {
     SetRating {
@@ -139,6 +145,29 @@ pub enum JournalOp {
         root_id: i64,
         before: RelocateRootState,
         after: RelocateRootState,
+    },
+    MoveItem {
+        item_id: i64,
+        before_album_id: i64,
+        before_album: String,
+        after_album_id: Option<i64>,
+        after_album: String,
+        name: String,
+        src_path: String,
+        dst_path: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sidecars: Vec<SidecarMove>,
+    },
+    RenameItem {
+        item_id: i64,
+        album_id: i64,
+        album: String,
+        before_name: String,
+        after_name: String,
+        src_path: String,
+        dst_path: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sidecars: Vec<SidecarMove>,
     },
 }
 
@@ -238,6 +267,58 @@ impl JournalOp {
                 before: after.clone(),
                 after: before.clone(),
             },
+            Self::MoveItem {
+                item_id,
+                before_album_id,
+                before_album,
+                after_album_id,
+                after_album,
+                name,
+                src_path,
+                dst_path,
+                sidecars,
+            } => Self::MoveItem {
+                item_id: *item_id,
+                before_album_id: after_album_id.unwrap_or(0),
+                before_album: after_album.clone(),
+                after_album_id: Some(*before_album_id),
+                after_album: before_album.clone(),
+                name: name.clone(),
+                src_path: dst_path.clone(),
+                dst_path: src_path.clone(),
+                sidecars: sidecars
+                    .iter()
+                    .map(|s| SidecarMove {
+                        src_path: s.dst_path.clone(),
+                        dst_path: s.src_path.clone(),
+                    })
+                    .collect(),
+            },
+            Self::RenameItem {
+                item_id,
+                album_id,
+                album,
+                before_name,
+                after_name,
+                src_path,
+                dst_path,
+                sidecars,
+            } => Self::RenameItem {
+                item_id: *item_id,
+                album_id: *album_id,
+                album: album.clone(),
+                before_name: after_name.clone(),
+                after_name: before_name.clone(),
+                src_path: dst_path.clone(),
+                dst_path: src_path.clone(),
+                sidecars: sidecars
+                    .iter()
+                    .map(|s| SidecarMove {
+                        src_path: s.dst_path.clone(),
+                        dst_path: s.src_path.clone(),
+                    })
+                    .collect(),
+            },
         }
     }
 
@@ -289,6 +370,38 @@ impl JournalOp {
                 before.identifier.as_deref().unwrap_or("<none>"),
                 after.identifier.as_deref().unwrap_or("<none>")
             ),
+            Self::MoveItem {
+                item_id,
+                src_path,
+                dst_path,
+                sidecars,
+                ..
+            } => {
+                if sidecars.is_empty() {
+                    format!("item #{item_id}  move: {src_path} -> {dst_path}")
+                } else {
+                    format!(
+                        "item #{item_id}  move: {src_path} -> {dst_path} (+{} sidecar(s))",
+                        sidecars.len()
+                    )
+                }
+            }
+            Self::RenameItem {
+                item_id,
+                src_path,
+                dst_path,
+                sidecars,
+                ..
+            } => {
+                if sidecars.is_empty() {
+                    format!("item #{item_id}  rename: {src_path} -> {dst_path}")
+                } else {
+                    format!(
+                        "item #{item_id}  rename: {src_path} -> {dst_path} (+{} sidecar(s))",
+                        sidecars.len()
+                    )
+                }
+            }
         }
     }
 }
@@ -650,12 +763,17 @@ pub(crate) fn apply_journal_op(conn: &Connection, op: &JournalOp) -> Result<(), 
                 ],
             )?;
         }
+        JournalOp::MoveItem { .. } | JournalOp::RenameItem { .. } => {
+            return Err(CliError::Other(
+                "Filesystem JournalOp must be executed via fs_ops transactional batch".to_string(),
+            ));
+        }
     }
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn commit_and_journal<P, E>(
+pub(crate) fn commit_and_journal_with_fs<P, E>(
     db_path: &Path,
     opts: &MutationOptions<'_>,
     command: String,
@@ -666,12 +784,12 @@ pub(crate) fn commit_and_journal<P, E>(
     stderr: &mut dyn Write,
 ) -> Result<MutationReport, CliError>
 where
-    P: FnOnce(&Connection) -> Result<Vec<JournalOp>, CliError>,
-    E: FnOnce(&Transaction<'_>) -> Result<Vec<JournalOp>, CliError>,
+    P: FnOnce(&Connection) -> Result<(Vec<JournalOp>, crate::fs_ops::DiskPlan), CliError>,
+    E: FnOnce(&Transaction<'_>, &[JournalOp]) -> Result<Vec<JournalOp>, CliError>,
 {
     let (mut conn, _) = open_for_write(db_path, opts.force)?;
     let oplog_path = resolve_oplog_path(db_path, opts.custom_oplog);
-    let planned_ops = plan_ops(&conn)?;
+    let (planned_ops, disk_plan) = plan_ops(&conn)?;
 
     if opts.dry_run || planned_ops.is_empty() {
         return Ok(MutationReport {
@@ -698,15 +816,18 @@ where
         None
     };
 
-    // Open/verify journal file handle before committing SQLite to avoid post-commit path/perm failures.
+    // Open/verify journal file handle before touching disk or committing SQLite.
     let mut oplog_file = open_oplog_append(&oplog_path)?;
+
+    let mut disk_guard = crate::fs_ops::execute_disk_plan(&disk_plan)?;
 
     let committed_ops = {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let ops = apply_in_tx(&tx)?;
+        let ops = apply_in_tx(&tx, &planned_ops)?;
         tx.commit()?;
         ops
     };
+    disk_guard.disarm();
 
     if committed_ops.is_empty() {
         return Ok(MutationReport {
@@ -748,6 +869,33 @@ where
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn commit_and_journal<P, E>(
+    db_path: &Path,
+    opts: &MutationOptions<'_>,
+    command: String,
+    target_items: usize,
+    reverts_tx_id: Option<String>,
+    plan_ops: P,
+    apply_in_tx: E,
+    stderr: &mut dyn Write,
+) -> Result<MutationReport, CliError>
+where
+    P: FnOnce(&Connection) -> Result<Vec<JournalOp>, CliError>,
+    E: FnOnce(&Transaction<'_>) -> Result<Vec<JournalOp>, CliError>,
+{
+    commit_and_journal_with_fs(
+        db_path,
+        opts,
+        command,
+        target_items,
+        reverts_tx_id,
+        |conn| Ok((plan_ops(conn)?, crate::fs_ops::DiskPlan::default())),
+        |tx, _| apply_in_tx(tx),
+        stderr,
+    )
+}
+
 pub fn run_undo(
     db_path: &Path,
     tx_id: Option<&str>,
@@ -786,22 +934,36 @@ pub fn run_undo(
     }
 
     let inverse_ops: Vec<JournalOp> = target.ops.iter().rev().map(JournalOp::inverse).collect();
+    let has_fs_ops = inverse_ops
+        .iter()
+        .any(|op| matches!(op, JournalOp::MoveItem { .. } | JournalOp::RenameItem { .. }));
     let preview_ops = inverse_ops.clone();
     let command = format!("undo {}", target.tx_id);
     let target_tx_id = target.tx_id.clone();
 
-    commit_and_journal(
+    commit_and_journal_with_fs(
         db_path,
         opts,
         command,
         0,
         Some(target_tx_id),
-        |_| Ok(preview_ops),
-        |tx| {
-            for op in &inverse_ops {
-                apply_journal_op(tx, op)?;
+        |conn| {
+            let disk_plan = if has_fs_ops {
+                crate::fs_ops::plan_undo_fs_ops(conn, &preview_ops)?
+            } else {
+                crate::fs_ops::DiskPlan::default()
+            };
+            Ok((preview_ops, disk_plan))
+        },
+        |tx, ops| {
+            if has_fs_ops {
+                crate::fs_ops::apply_fs_journal_ops_in_tx(tx, ops)
+            } else {
+                for op in ops {
+                    apply_journal_op(tx, op)?;
+                }
+                Ok(ops.to_vec())
             }
-            Ok(inverse_ops)
         },
         stderr,
     )

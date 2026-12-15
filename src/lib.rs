@@ -4,6 +4,7 @@ pub mod cli;
 pub mod doctor;
 pub mod error;
 pub mod fingerprint;
+pub mod fs_ops;
 pub mod metadata;
 pub mod oplog;
 pub mod output;
@@ -597,6 +598,78 @@ fn dispatch(
                 &mutation_opts(cli, mutation),
                 stderr,
             )?;
+            render_mutation_report(format, cli.quiet, &report, stdout)
+        }
+        Command::Move {
+            to,
+            manifest,
+            create_album,
+            ids,
+            ids_from_stdin,
+            mutation,
+        } => {
+            let db_path = require_db_path(cli)?;
+            let report = match (to.as_deref(), manifest.as_deref()) {
+                (Some(album), None) => {
+                    let target_ids = resolve_target_ids(ids, *ids_from_stdin, stdin)?;
+                    fs_ops::mutate_move_to(
+                        &db_path,
+                        album,
+                        &target_ids,
+                        *create_album,
+                        &mutation_opts(cli, mutation),
+                        stderr,
+                    )?
+                }
+                (None, Some(manifest_src)) => fs_ops::mutate_move_manifest(
+                    &db_path,
+                    manifest_src,
+                    *create_album,
+                    &mutation_opts(cli, mutation),
+                    stdin,
+                    stderr,
+                )?,
+                (None, None) => {
+                    return Err(CliError::Usage(
+                        "Specify either `--to <ALBUM_PATH>` or `--manifest <FILE|->`".to_string(),
+                    ));
+                }
+                (Some(_), Some(_)) => {
+                    return Err(CliError::Usage(
+                        "Cannot combine `--to` and `--manifest`".to_string(),
+                    ));
+                }
+            };
+            render_mutation_report(format, cli.quiet, &report, stdout)
+        }
+        Command::Rename {
+            id,
+            new_name,
+            manifest,
+            mutation,
+        } => {
+            let db_path = require_db_path(cli)?;
+            let report = match (id, new_name.as_deref(), manifest.as_deref()) {
+                (Some(item_id), Some(name), None) => fs_ops::mutate_rename_single(
+                    &db_path,
+                    *item_id,
+                    name,
+                    &mutation_opts(cli, mutation),
+                    stderr,
+                )?,
+                (None, None, Some(manifest_src)) => fs_ops::mutate_rename_manifest(
+                    &db_path,
+                    manifest_src,
+                    &mutation_opts(cli, mutation),
+                    stdin,
+                    stderr,
+                )?,
+                _ => {
+                    return Err(CliError::Usage(
+                        "Specify either `<ID> <NEW_NAME>` or `--manifest <FILE|->`".to_string(),
+                    ));
+                }
+            };
             render_mutation_report(format, cli.quiet, &report, stdout)
         }
     }
