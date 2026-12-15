@@ -590,3 +590,49 @@ fn relocate_rejects_unknown_from_missing_uuid_relative_to_and_non_v17_schema() {
     ]);
     assert_eq!(code, 0, "stderr={stderr}");
 }
+
+#[test]
+fn relocate_aborts_before_mutation_when_active_reader_blocks_wal_checkpoint() {
+    let tmp = TempDir::new().unwrap();
+    let db = init_fresh_db(&tmp);
+    let db_str = db.to_str().unwrap();
+    let nas_root = tmp.path().join("nas");
+    fs::create_dir_all(&nas_root).unwrap();
+    let root_id = seed_album_root_and_uncheckpointed_wal(&db, &nas_root);
+
+    // Reader opens an active snapshot BEFORE new WAL writes occur, pinning the WAL tail.
+    let reader = Connection::open(&db).unwrap();
+    reader.execute_batch("BEGIN; SELECT COUNT(*) FROM AlbumRoots;").unwrap();
+
+    let writer = Connection::open(&db).unwrap();
+    writer
+        .execute_batch("PRAGMA wal_autocheckpoint = 0; INSERT INTO Tags (pid, name) VALUES (0, 'PinnedWal');")
+        .unwrap();
+    drop(writer);
+
+    let (code, _, stderr) = run_cli(&[
+        "--db",
+        db_str,
+        "relocate",
+        "--from",
+        nas_root.to_str().unwrap(),
+        "--to",
+        "/Volumes/photos",
+        "--type",
+        "network",
+    ]);
+    assert_eq!(code, 1, "expected busy error, stderr={stderr}");
+    assert!(stderr.contains("busy"), "stderr={stderr}");
+
+    // Neither AlbumRoots nor .oplog.jsonl was modified
+    let ident: String = reader
+        .query_row(
+            "SELECT identifier FROM AlbumRoots WHERE id = ?1",
+            [root_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ident, format!("volumeid:?path={}", nas_root.display()));
+    assert!(!tmp.path().join("digikam4.db.oplog.jsonl").exists());
+    drop(reader);
+}

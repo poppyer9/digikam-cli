@@ -293,7 +293,7 @@ pub enum Command {
         #[arg(long, value_name = "PATH_OR_ROOT_ID")]
         from: String,
 
-        /// Target absolute path or mountpoint on destination machine
+        /// Target Collection Root path (or volume-relative path for --type local-uuid)
         #[arg(long, value_name = "TARGET_PATH")]
         to: String,
 

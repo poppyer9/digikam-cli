@@ -11,12 +11,21 @@ use crate::oplog::{
 };
 use crate::schema::{open_for_write, resolve_album_root_path};
 
-pub const ROOT_TYPE_VOLUME_HARD_WIRED: i64 = 1;
-pub const ROOT_TYPE_NETWORK: i64 = 3;
+/// digiKam `CollectionLocation::Type` enum values (`collectionlocation.h`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i64)]
+pub enum CollectionRootType {
+    VolumeHardWired = 1,
+    Network = 3,
+}
 
 /// digiKam `CollectionLocation::CaseSensitivity` enum values (`collectionlocation.h`).
-pub const CASE_SENSITIVITY_INSENSITIVE: i64 = 1;
-pub const CASE_SENSITIVITY_SENSITIVE: i64 = 2;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i64)]
+pub enum CaseSensitivity {
+    Insensitive = 1,
+    Sensitive = 2,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelocateType {
@@ -65,6 +74,15 @@ pub fn percent_encode_query_value(value: &str) -> String {
     out
 }
 
+fn trim_trailing_slash(raw: &str) -> String {
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn normalize_abs_path(raw: &str, flag: &str) -> Result<String, CliError> {
     if raw.trim().is_empty() {
         return Err(CliError::Usage(format!("{flag} path cannot be empty")));
@@ -74,21 +92,7 @@ fn normalize_abs_path(raw: &str, flag: &str) -> Result<String, CliError> {
             "{flag} must be an absolute path starting with '/' (got '{raw}')"
         )));
     }
-    let trimmed = raw.trim_end_matches('/');
-    if trimmed.is_empty() {
-        Ok("/".to_string())
-    } else {
-        Ok(trimmed.to_string())
-    }
-}
-
-fn normalize_match_path(raw: &str) -> String {
-    let trimmed = raw.trim_end_matches('/');
-    if trimmed.is_empty() {
-        "/".to_string()
-    } else {
-        trimmed.to_string()
-    }
+    Ok(trim_trailing_slash(raw))
 }
 
 fn read_collection_file_uuid(root_dir: &Path) -> Option<String> {
@@ -102,11 +106,12 @@ fn read_collection_file_uuid(root_dir: &Path) -> Option<String> {
     }
 }
 
-fn default_case_sensitivity() -> i64 {
-    if cfg!(target_os = "macos") {
-        CASE_SENSITIVITY_INSENSITIVE
-    } else {
-        CASE_SENSITIVITY_SENSITIVE
+fn resolve_case_sensitivity(case_sensitive: Option<bool>) -> CaseSensitivity {
+    match case_sensitive {
+        Some(true) => CaseSensitivity::Sensitive,
+        Some(false) => CaseSensitivity::Insensitive,
+        None if cfg!(target_os = "macos") => CaseSensitivity::Insensitive,
+        None => CaseSensitivity::Sensitive,
     }
 }
 
@@ -116,66 +121,52 @@ fn build_target_root_state(
     uuid: Option<&str>,
     case_sensitive: Option<bool>,
 ) -> Result<RelocateRootState, CliError> {
-    let case_sensitivity = Some(match case_sensitive {
-        Some(true) => CASE_SENSITIVITY_SENSITIVE,
-        Some(false) => CASE_SENSITIVITY_INSENSITIVE,
-        None => default_case_sensitivity(),
-    });
+    let case_sens = Some(resolve_case_sensitivity(case_sensitive) as i64);
 
-    match relocate_type {
-        RelocateType::Network => {
-            if uuid.is_some() {
-                return Err(CliError::Usage(
-                    "--uuid is only valid with --type local-uuid".to_string(),
-                ));
-            }
-            Ok(RelocateRootState {
-                identifier: Some(format!(
-                    "networkshareid:?mountpath={}",
-                    percent_encode_query_value(clean_to)
-                )),
-                specific_path: Some("/".to_string()),
-                case_sensitivity,
-                root_type: ROOT_TYPE_NETWORK,
-            })
-        }
-        RelocateType::LocalPath => {
-            if uuid.is_some() {
-                return Err(CliError::Usage(
-                    "--uuid is only valid with --type local-uuid".to_string(),
-                ));
-            }
-            Ok(RelocateRootState {
-                identifier: Some(format!(
-                    "volumeid:?path={}",
-                    percent_encode_query_value(clean_to)
-                )),
-                specific_path: Some("/".to_string()),
-                case_sensitivity,
-                root_type: ROOT_TYPE_VOLUME_HARD_WIRED,
-            })
-        }
+    if relocate_type != RelocateType::LocalUuid && uuid.is_some() {
+        return Err(CliError::Usage(
+            "--uuid is only valid with --type local-uuid".to_string(),
+        ));
+    }
+
+    let (identifier, specific_path, root_type) = match relocate_type {
+        RelocateType::Network => (
+            format!("networkshareid:?mountpath={}", percent_encode_query_value(clean_to)),
+            "/".to_string(),
+            CollectionRootType::Network,
+        ),
+        RelocateType::LocalPath => (
+            format!("volumeid:?path={}", percent_encode_query_value(clean_to)),
+            "/".to_string(),
+            CollectionRootType::VolumeHardWired,
+        ),
         RelocateType::LocalUuid => {
             let raw_uuid = uuid.map(str::trim).filter(|u| !u.is_empty()).ok_or_else(|| {
                 CliError::Usage("--uuid <UUID> is required when --type is local-uuid".to_string())
             })?;
-            let mut identifier = format!("volumeid:?uuid={}", percent_encode_query_value(raw_uuid));
+            let mut ident = format!("volumeid:?uuid={}", percent_encode_query_value(raw_uuid));
             if let Some(file_uuid) = read_collection_file_uuid(Path::new(clean_to)) {
-                identifier.push_str("&fileuuid=");
-                identifier.push_str(&percent_encode_query_value(&file_uuid));
+                ident.push_str("&fileuuid=");
+                ident.push_str(&percent_encode_query_value(&file_uuid));
             }
-            Ok(RelocateRootState {
-                identifier: Some(identifier),
-                specific_path: Some(clean_to.to_string()),
-                case_sensitivity,
-                root_type: ROOT_TYPE_VOLUME_HARD_WIRED,
-            })
+            (
+                ident,
+                clean_to.to_string(),
+                CollectionRootType::VolumeHardWired,
+            )
         }
-    }
+    };
+
+    Ok(RelocateRootState {
+        identifier: Some(identifier),
+        specific_path: Some(specific_path),
+        case_sensitivity: case_sens,
+        root_type: root_type as i64,
+    })
 }
 
 fn paths_match(candidate: &str, from: &str, from_canon: Option<&Path>) -> bool {
-    if normalize_match_path(candidate) == normalize_match_path(from) {
+    if trim_trailing_slash(candidate) == trim_trailing_slash(from) {
         return true;
     }
     if let Some(fc) = from_canon {
@@ -260,6 +251,23 @@ fn match_album_root(
     }
 }
 
+fn plan_relocate_ops(
+    conn: &Connection,
+    from: &str,
+    target_state: &RelocateRootState,
+) -> Result<Vec<JournalOp>, CliError> {
+    let (root_id, before) = match_album_root(conn, from)?;
+    if before == *target_state {
+        Ok(Vec::new())
+    } else {
+        Ok(vec![JournalOp::RelocateRoot {
+            root_id,
+            before,
+            after: target_state.clone(),
+        }])
+    }
+}
+
 fn checkpoint_wal_truncate(db_path: &Path, force: bool) -> Result<(), CliError> {
     let (conn, _) = open_for_write(db_path, force)?;
     let (busy, _log_frames, _checkpointed): (i64, i64, i64) =
@@ -287,6 +295,11 @@ pub fn run_relocate(
     let target_state =
         build_target_root_state(&clean_to, opts.relocate_type, opts.uuid, opts.case_sensitive)?;
 
+    // Pre-flight WAL checkpoint before committing so an active blocking reader fails before any mutation.
+    if !opts.mutation.dry_run {
+        checkpoint_wal_truncate(db_path, opts.mutation.force)?;
+    }
+
     let command = format!(
         "relocate --from {from} --to {clean_to} --type {}",
         opts.relocate_type.as_str()
@@ -298,30 +311,13 @@ pub fn run_relocate(
         command,
         1,
         None,
-        |conn| {
-            let (root_id, before) = match_album_root(conn, from)?;
-            if before == target_state {
-                Ok(Vec::new())
-            } else {
-                Ok(vec![JournalOp::RelocateRoot {
-                    root_id,
-                    before,
-                    after: target_state.clone(),
-                }])
-            }
-        },
+        |conn| plan_relocate_ops(conn, from, &target_state),
         |tx| {
-            let (root_id, before) = match_album_root(tx, from)?;
-            if before == target_state {
-                return Ok(Vec::new());
+            let ops = plan_relocate_ops(tx, from, &target_state)?;
+            for op in &ops {
+                apply_journal_op(tx, op)?;
             }
-            let op = JournalOp::RelocateRoot {
-                root_id,
-                before,
-                after: target_state.clone(),
-            };
-            apply_journal_op(tx, &op)?;
-            Ok(vec![op])
+            Ok(ops)
         },
         stderr,
     )?;
