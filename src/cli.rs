@@ -207,6 +207,23 @@ impl From<CliColorLabel> for crate::catalog::ColorLabelFilter {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliRelocateType {
+    Network,
+    LocalUuid,
+    LocalPath,
+}
+
+impl From<CliRelocateType> for crate::relocate::RelocateType {
+    fn from(value: CliRelocateType) -> Self {
+        match value {
+            CliRelocateType::Network => Self::Network,
+            CliRelocateType::LocalUuid => Self::LocalUuid,
+            CliRelocateType::LocalPath => Self::LocalPath,
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "digikam-cli",
@@ -270,6 +287,31 @@ pub enum Command {
     },
     /// Validate Catalog integrity, schema version, WAL state, orphans, and duplicates
     Doctor,
+    /// Checkpoint WAL and rewrite Collection Root identifiers/paths for another device
+    Relocate {
+        /// Source Collection Root path, identifier, or numeric root ID
+        #[arg(long, value_name = "PATH_OR_ROOT_ID")]
+        from: String,
+
+        /// Target absolute path or mountpoint on destination machine
+        #[arg(long, value_name = "TARGET_PATH")]
+        to: String,
+
+        /// Target Collection Root type
+        #[arg(long = "type", value_enum)]
+        relocate_type: CliRelocateType,
+
+        /// Partition/volume UUID (required when --type local-uuid)
+        #[arg(long, value_name = "UUID")]
+        uuid: Option<String>,
+
+        /// Override case sensitivity (true = case-sensitive, false = case-insensitive)
+        #[arg(long, value_name = "BOOL")]
+        case_sensitive: Option<bool>,
+
+        #[command(flatten)]
+        mutation: MutationFlags,
+    },
     /// Add or incrementally scan a Collection Root
     Scan {
         /// Path to the Collection Root directory to scan

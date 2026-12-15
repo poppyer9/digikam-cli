@@ -383,9 +383,15 @@ impl JournalOp {
                 before,
                 after,
             } => format!(
-                "root #{root_id}  relocate: {} -> {}",
+                "root #{root_id}  relocate: {} (path={}, type={}, case={}) -> {} (path={}, type={}, case={})",
                 before.identifier.as_deref().unwrap_or("<none>"),
-                after.identifier.as_deref().unwrap_or("<none>")
+                before.specific_path.as_deref().unwrap_or("<none>"),
+                before.root_type,
+                before.case_sensitivity.map_or_else(|| "none".to_string(), |c| c.to_string()),
+                after.identifier.as_deref().unwrap_or("<none>"),
+                after.specific_path.as_deref().unwrap_or("<none>"),
+                after.root_type,
+                after.case_sensitivity.map_or_else(|| "none".to_string(), |c| c.to_string()),
             ),
             Self::MoveItem {
                 item_id,

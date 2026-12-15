@@ -8,6 +8,7 @@ pub mod fs_ops;
 pub mod metadata;
 pub mod oplog;
 pub mod output;
+pub mod relocate;
 pub mod scanner;
 pub mod schema;
 
@@ -240,6 +241,26 @@ fn dispatch(
                 ));
             }
             Ok(())
+        }
+        Command::Relocate {
+            from,
+            to,
+            relocate_type,
+            uuid,
+            case_sensitive,
+            mutation,
+        } => {
+            let db_path = require_db_path(cli)?;
+            let opts = relocate::RelocateOptions {
+                from,
+                to,
+                relocate_type: (*relocate_type).into(),
+                uuid: uuid.as_deref(),
+                case_sensitive: *case_sensitive,
+                mutation: mutation_opts(cli, mutation),
+            };
+            let report = relocate::run_relocate(&db_path, &opts, stderr)?;
+            render_mutation_report(format, cli.quiet, &report, stdout)
         }
         Command::Scan {
             root_path,
