@@ -20,8 +20,8 @@ use crate::metadata::{
     detect_media_format, extract_native, overlay_sidecar, ExtractedMetadata, MetadataFallback,
     RAW_EXTENSIONS,
 };
-use crate::schema::open_for_write;
 use crate::schema::seed::{COLOR_LABEL_TAGS, INTERNAL_TAGS_ROOT, PICK_LABEL_TAGS};
+use crate::schema::{open_for_write, resolve_album_root_path};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaFilter {
@@ -220,34 +220,6 @@ fn relative_album_path(root: &Path, dir_path: &Path) -> String {
     }
 }
 
-fn extract_query_param(identifier: &str, key: &str) -> Option<String> {
-    let (_, query) = identifier.split_once('?')?;
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k == key && !v.is_empty() {
-                return Some(v.to_string());
-            }
-        }
-    }
-    None
-}
-
-fn resolve_root_path_from_row(
-    identifier: Option<&str>,
-    specific_path: Option<&str>,
-) -> Option<PathBuf> {
-    let ident = identifier?;
-    let base = extract_query_param(ident, "mountpath")
-        .or_else(|| extract_query_param(ident, "path"))?;
-    let sub = specific_path.unwrap_or("");
-    let joined = if sub.is_empty() || sub == "/" {
-        base
-    } else {
-        format!("{}/{}", base.trim_end_matches('/'), sub.trim_start_matches('/'))
-    };
-    Some(PathBuf::from(joined))
-}
-
 fn find_or_create_album_root(conn: &Connection, canon_root: &Path) -> Result<i64, CliError> {
     let mut stmt = conn.prepare("SELECT id, identifier, specificPath FROM AlbumRoots ORDER BY id")?;
     let rows = stmt.query_map([], |row| {
@@ -261,7 +233,7 @@ fn find_or_create_album_root(conn: &Connection, canon_root: &Path) -> Result<i64
     for row in rows {
         let (id, identifier, specific_path) = row?;
         if let Some(resolved) =
-            resolve_root_path_from_row(identifier.as_deref(), specific_path.as_deref())
+            resolve_album_root_path(identifier.as_deref(), specific_path.as_deref()).map(PathBuf::from)
         {
             let matches = fs::canonicalize(&resolved)
                 .map(|c| c == canon_root)

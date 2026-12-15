@@ -7,6 +7,7 @@ use serde::Serialize;
 
 use crate::error::CliError;
 use crate::schema::guard::{read_schema_info, warn_if_not_v17};
+use crate::schema::{count_visible_duplicates, resolve_album_root_path};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct OrphanCounts {
@@ -100,32 +101,6 @@ fn table_exists(conn: &Connection, name: &str) -> Result<bool, CliError> {
         |row| row.get(0),
     )?;
     Ok(count > 0)
-}
-
-fn extract_query_param(identifier: &str, key: &str) -> Option<String> {
-    let (_, query) = identifier.split_once('?')?;
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k == key && !v.is_empty() {
-                return Some(v.to_string());
-            }
-        }
-    }
-    None
-}
-
-fn resolve_album_root_path(identifier: Option<&str>, specific_path: Option<&str>) -> Option<String> {
-    let ident = identifier?;
-    let base = extract_query_param(ident, "mountpath")
-        .or_else(|| extract_query_param(ident, "path"))?;
-    let sub = specific_path.unwrap_or("");
-    if sub.is_empty() || sub == "/" {
-        Some(base)
-    } else {
-        let base_trimmed = base.trim_end_matches('/');
-        let sub_trimmed = sub.trim_start_matches('/');
-        Some(format!("{base_trimmed}/{sub_trimmed}"))
-    }
 }
 
 pub fn run_doctor(db_path: &Path, stderr: &mut dyn Write) -> Result<DoctorReport, CliError> {
@@ -256,24 +231,7 @@ pub fn run_doctor(db_path: &Path, stderr: &mut dyn Write) -> Result<DoctorReport
     }
 
     let duplicates = if table_exists(&conn, "Images")? {
-        let duplicate_groups = query_i64(
-            &conn,
-            "SELECT COUNT(*) FROM (
-                SELECT 1 FROM Images
-                WHERE uniqueHash IS NOT NULL AND uniqueHash != '' AND status = 1
-                GROUP BY uniqueHash, fileSize
-                HAVING COUNT(*) > 1
-            )",
-        )?;
-        let duplicate_items = query_i64(
-            &conn,
-            "SELECT COALESCE(SUM(cnt), 0) FROM (
-                SELECT COUNT(*) AS cnt FROM Images
-                WHERE uniqueHash IS NOT NULL AND uniqueHash != '' AND status = 1
-                GROUP BY uniqueHash, fileSize
-                HAVING COUNT(*) > 1
-            )",
-        )?;
+        let (duplicate_groups, duplicate_items) = count_visible_duplicates(&conn)?;
         DuplicateSummary {
             duplicate_groups,
             duplicate_items,

@@ -34,3 +34,34 @@ where
         }
     }
 }
+
+pub fn write_ndjson_line<T: Serialize>(
+    quiet: bool,
+    value: &T,
+    stdout: &mut dyn Write,
+) -> io::Result<()> {
+    if quiet {
+        return Ok(());
+    }
+    serde_json::to_writer(&mut *stdout, value).map_err(io::Error::other)?;
+    writeln!(stdout)
+}
+
+pub fn write_ndjson_iter<I, T>(
+    quiet: bool,
+    iter: I,
+    stdout: &mut dyn Write,
+) -> io::Result<()>
+where
+    I: IntoIterator<Item = T>,
+    T: Serialize,
+{
+    if quiet {
+        return Ok(());
+    }
+    for item in iter {
+        serde_json::to_writer(&mut *stdout, &item).map_err(io::Error::other)?;
+        writeln!(stdout)?;
+    }
+    Ok(())
+}

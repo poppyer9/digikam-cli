@@ -18,7 +18,7 @@ use serde::Serialize;
 
 use crate::cli::{Cli, Command};
 use crate::error::{exit_code, CliError};
-use crate::output::{write_output, OutputFormat};
+use crate::output::{write_ndjson_iter, write_ndjson_line, write_output, OutputFormat};
 
 #[derive(Serialize)]
 struct JsonError {
@@ -85,6 +85,13 @@ fn require_db_path(cli: &Cli) -> Result<PathBuf, CliError> {
     cli.db.clone().ok_or_else(|| {
         CliError::Usage("Missing Catalog path: pass --db <PATH> or set DIGIKAM_DB".to_string())
     })
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum AlbumsNdjsonRecord<'a> {
+    CollectionRoot(&'a catalog::CollectionRootEntry),
+    Album(&'a catalog::AlbumEntry),
 }
 
 fn dispatch(
@@ -229,13 +236,12 @@ fn dispatch(
             let db_path = require_db_path(cli)?;
             let report = catalog::list_albums(&db_path, stderr)?;
             if format == OutputFormat::Ndjson {
-                if !cli.quiet {
-                    for album in &report.albums {
-                        serde_json::to_writer(&mut *stdout, album)
-                            .map_err(std::io::Error::other)?;
-                        writeln!(stdout)?;
-                    }
-                }
+                let records = report
+                    .collection_roots
+                    .iter()
+                    .map(AlbumsNdjsonRecord::CollectionRoot)
+                    .chain(report.albums.iter().map(AlbumsNdjsonRecord::Album));
+                write_ndjson_iter(cli.quiet, records, stdout)?;
                 return Ok(());
             }
             write_output(format, cli.quiet, &report, stdout, |out| {
@@ -274,12 +280,7 @@ fn dispatch(
             let db_path = require_db_path(cli)?;
             let tags = catalog::list_tags(&db_path, *all, stderr)?;
             if format == OutputFormat::Ndjson {
-                if !cli.quiet {
-                    for tag in &tags {
-                        serde_json::to_writer(&mut *stdout, tag).map_err(std::io::Error::other)?;
-                        writeln!(stdout)?;
-                    }
-                }
+                write_ndjson_iter(cli.quiet, &tags, stdout)?;
                 return Ok(());
             }
             write_output(format, cli.quiet, &tags, stdout, |out| {
@@ -369,16 +370,14 @@ fn dispatch(
                 limit: *limit,
                 offset: *offset,
             };
-            let items = catalog::query_items(&db_path, &opts, stderr)?;
             if format == OutputFormat::Ndjson {
-                if !cli.quiet {
-                    for item in &items {
-                        serde_json::to_writer(&mut *stdout, item).map_err(std::io::Error::other)?;
-                        writeln!(stdout)?;
-                    }
-                }
+                catalog::stream_query_items(&db_path, &opts, stderr, |item| {
+                    write_ndjson_line(cli.quiet, &item, stdout)?;
+                    Ok(())
+                })?;
                 return Ok(());
             }
+            let items = catalog::query_items(&db_path, &opts, stderr)?;
             write_output(format, cli.quiet, &items, stdout, |out| {
                 if items.is_empty() {
                     return writeln!(out, "No matching items.");
@@ -395,7 +394,13 @@ fn dispatch(
                     writeln!(
                         out,
                         "#{}  {}  {}  rating={}  pick={}  color={}  tags={}",
-                        item.id, item.album, item.name, rating_str, item.pick, item.color, tags_str
+                        item.id,
+                        item.album.as_deref().unwrap_or("-"),
+                        item.name,
+                        rating_str,
+                        item.pick,
+                        item.color,
+                        tags_str
                     )?;
                 }
                 Ok(())

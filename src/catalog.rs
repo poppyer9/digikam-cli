@@ -7,10 +7,10 @@ use rusqlite::{params_from_iter, types::Value as SqlValue, Connection, OptionalE
 use serde::Serialize;
 
 use crate::error::CliError;
-use crate::schema::open_for_read;
 use crate::schema::seed::{
     COLOR_LABEL_TAGS, INTERNAL_TAGS_ROOT, INTERNAL_TAG_PROPERTY, PICK_LABEL_TAGS,
 };
+use crate::schema::{count_visible_duplicates, open_for_read, resolve_album_root_path};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CollectionRootEntry {
@@ -89,6 +89,23 @@ pub enum PickLabelFilter {
     Accepted,
 }
 
+impl PickLabelFilter {
+    const ALL: &[(Self, &'static str, &'static str)] = &[
+        (Self::None, "none", "Pick Label None"),
+        (Self::Rejected, "rejected", "Pick Label Rejected"),
+        (Self::Pending, "pending", "Pick Label Pending"),
+        (Self::Accepted, "accepted", "Pick Label Accepted"),
+    ];
+
+    fn tag_name(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|(v, _, _)| *v == self)
+            .map(|(_, _, tag)| *tag)
+            .unwrap_or("Pick Label None")
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColorLabelFilter {
     None,
@@ -101,6 +118,29 @@ pub enum ColorLabelFilter {
     Gray,
     Black,
     White,
+}
+
+impl ColorLabelFilter {
+    const ALL: &[(Self, &'static str, &'static str)] = &[
+        (Self::None, "none", "Color Label None"),
+        (Self::Red, "red", "Color Label Red"),
+        (Self::Orange, "orange", "Color Label Orange"),
+        (Self::Yellow, "yellow", "Color Label Yellow"),
+        (Self::Green, "green", "Color Label Green"),
+        (Self::Blue, "blue", "Color Label Blue"),
+        (Self::Magenta, "magenta", "Color Label Magenta"),
+        (Self::Gray, "gray", "Color Label Gray"),
+        (Self::Black, "black", "Color Label Black"),
+        (Self::White, "white", "Color Label White"),
+    ];
+
+    fn tag_name(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|(v, _, _)| *v == self)
+            .map(|(_, _, tag)| *tag)
+            .unwrap_or("Color Label None")
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -125,9 +165,9 @@ pub struct QueryOptions {
 #[derive(Debug, Clone, Serialize)]
 pub struct QueryItem {
     pub id: i64,
-    pub album_root_id: i64,
-    pub album_id: i64,
-    pub album: String,
+    pub album_root_id: Option<i64>,
+    pub album_id: Option<i64>,
+    pub album: Option<String>,
     pub name: String,
     pub full_path: Option<String>,
     pub status: i64,
@@ -149,37 +189,6 @@ pub struct QueryItem {
     pub longitude: Option<f64>,
 }
 
-fn extract_query_param(identifier: &str, key: &str) -> Option<String> {
-    let (_, query) = identifier.split_once('?')?;
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k == key && !v.is_empty() {
-                return Some(v.to_string());
-            }
-        }
-    }
-    None
-}
-
-pub(crate) fn resolve_album_root_path(
-    identifier: Option<&str>,
-    specific_path: Option<&str>,
-) -> Option<String> {
-    let ident = identifier?;
-    let base = extract_query_param(ident, "mountpath")
-        .or_else(|| extract_query_param(ident, "path"))?;
-    let sub = specific_path.unwrap_or("");
-    if sub.is_empty() || sub == "/" {
-        Some(base)
-    } else {
-        Some(format!(
-            "{}/{}",
-            base.trim_end_matches('/'),
-            sub.trim_start_matches('/')
-        ))
-    }
-}
-
 fn join_album_path(root_path: Option<&str>, relative_path: &str) -> Option<String> {
     let base = root_path?.trim_end_matches('/');
     if relative_path == "/" || relative_path.is_empty() {
@@ -190,6 +199,19 @@ fn join_album_path(root_path: Option<&str>, relative_path: &str) -> Option<Strin
         })
     } else {
         Some(format!("{base}/{}", relative_path.trim_start_matches('/')))
+    }
+}
+
+fn join_item_path(
+    root_path: Option<&str>,
+    relative_path: Option<&str>,
+    name: &str,
+) -> Option<String> {
+    let album_dir = join_album_path(root_path, relative_path?)?;
+    if album_dir == "/" {
+        Some(format!("/{name}"))
+    } else {
+        Some(format!("{album_dir}/{name}"))
     }
 }
 
@@ -281,61 +303,92 @@ pub fn list_albums(db_path: &Path, stderr: &mut dyn Write) -> Result<AlbumsRepor
 }
 
 #[derive(Debug, Clone)]
-struct RawTag {
+struct TagNode {
     id: i64,
     pid: i64,
     name: String,
-    direct_count: i64,
-    recursive_count: i64,
 }
 
-fn load_internal_tag_ids(conn: &Connection) -> Result<HashSet<i64>, CliError> {
+fn load_tag_nodes(conn: &Connection) -> Result<Vec<TagNode>, CliError> {
+    let mut stmt = conn.prepare("SELECT id, COALESCE(pid, 0), name FROM Tags ORDER BY id")?;
+    let nodes = stmt
+        .query_map([], |row| {
+            Ok(TagNode {
+                id: row.get(0)?,
+                pid: row.get(1)?,
+                name: row.get(2)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(nodes)
+}
+
+fn build_tag_paths(nodes: &[TagNode]) -> HashMap<i64, String> {
+    let by_id: HashMap<i64, &TagNode> = nodes.iter().map(|t| (t.id, t)).collect();
+    let mut out = HashMap::with_capacity(nodes.len());
+
+    for node in nodes {
+        let mut segments = Vec::new();
+        let mut cur_id = node.id;
+        let mut visited = HashSet::new();
+        while cur_id > 0 && visited.insert(cur_id) {
+            if let Some(curr) = by_id.get(&cur_id) {
+                segments.push(curr.name.as_str());
+                cur_id = curr.pid;
+            } else {
+                break;
+            }
+        }
+        segments.reverse();
+        out.insert(node.id, segments.join("/"));
+    }
+
+    out
+}
+
+fn load_internal_tag_ids(
+    conn: &Connection,
+    nodes: &[TagNode],
+    path_map: &HashMap<i64, String>,
+) -> Result<HashSet<i64>, CliError> {
+    let valid_ids: HashSet<i64> = nodes.iter().map(|n| n.id).collect();
     let mut ids = HashSet::new();
 
     let mut prop_stmt = conn.prepare(
         "SELECT DISTINCT tagid FROM TagProperties WHERE property = ?1 AND tagid IS NOT NULL",
     )?;
     for row in prop_stmt.query_map([INTERNAL_TAG_PROPERTY], |r| r.get::<_, i64>(0))? {
-        ids.insert(row?);
+        let tid = row?;
+        if valid_ids.contains(&tid) {
+            ids.insert(tid);
+        }
     }
 
-    let mut root_stmt =
-        conn.prepare("SELECT id FROM Tags WHERE pid = 0 AND name = ?1")?;
-    let root_ids: Vec<i64> = root_stmt
-        .query_map([INTERNAL_TAGS_ROOT], |r| r.get::<_, i64>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    for rid in root_ids {
-        ids.insert(rid);
-        let mut desc_stmt = conn.prepare("SELECT id FROM TagsTree WHERE pid = ?1")?;
-        for row in desc_stmt.query_map([rid], |r| r.get::<_, i64>(0))? {
-            ids.insert(row?);
+    let internal_prefix = format!("{INTERNAL_TAGS_ROOT}/");
+    for node in nodes {
+        if let Some(path) = path_map.get(&node.id) {
+            if path == INTERNAL_TAGS_ROOT || path.starts_with(&internal_prefix) {
+                ids.insert(node.id);
+            }
         }
     }
 
     Ok(ids)
 }
 
-fn build_tag_paths(tags: &[RawTag]) -> HashMap<i64, String> {
-    let by_id: HashMap<i64, &RawTag> = tags.iter().map(|t| (t.id, t)).collect();
-    let mut out = HashMap::with_capacity(tags.len());
-
-    for tag in tags {
-        let mut segments = Vec::new();
-        let mut cur_id = tag.id;
-        let mut visited = HashSet::new();
-        while cur_id > 0 && visited.insert(cur_id) {
-            if let Some(node) = by_id.get(&cur_id) {
-                segments.push(node.name.as_str());
-                cur_id = node.pid;
-            } else {
-                break;
-            }
-        }
-        segments.reverse();
-        out.insert(tag.id, segments.join("/"));
+fn non_internal_tag_filter_sql(internal_ids: &HashSet<i64>, col: &str) -> String {
+    if internal_ids.is_empty() {
+        String::new()
+    } else {
+        let mut sorted: Vec<i64> = internal_ids.iter().copied().collect();
+        sorted.sort_unstable();
+        let in_list: String = sorted
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(" AND {col} NOT IN ({in_list})")
     }
-
-    out
 }
 
 pub fn list_tags(
@@ -344,13 +397,13 @@ pub fn list_tags(
     stderr: &mut dyn Write,
 ) -> Result<Vec<TagEntry>, CliError> {
     let (conn, _) = open_for_read(db_path, stderr)?;
-    let internal_ids = load_internal_tag_ids(&conn)?;
+    let nodes = load_tag_nodes(&conn)?;
+    let path_map = build_tag_paths(&nodes);
+    let internal_ids = load_internal_tag_ids(&conn, &nodes, &path_map)?;
 
     let mut stmt = conn.prepare(
         "SELECT
             t.id,
-            COALESCE(t.pid, 0) AS pid,
-            t.name,
             (SELECT COUNT(DISTINCT it.imageid)
              FROM ImageTags it
              INNER JOIN Images i ON i.id = it.imageid
@@ -363,38 +416,29 @@ pub fn list_tags(
          FROM Tags t
          ORDER BY t.id",
     )?;
-
-    let raw_tags: Vec<RawTag> = stmt
+    let counts: HashMap<i64, (i64, i64)> = stmt
         .query_map([], |row| {
-            Ok(RawTag {
-                id: row.get(0)?,
-                pid: row.get(1)?,
-                name: row.get(2)?,
-                direct_count: row.get(3)?,
-                recursive_count: row.get(4)?,
-            })
+            Ok((row.get::<_, i64>(0)?, (row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)))
         })?
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<HashMap<_, _>, _>>()?;
 
-    let path_map = build_tag_paths(&raw_tags);
-    let mut entries: Vec<TagEntry> = raw_tags
+    let mut entries: Vec<TagEntry> = nodes
         .into_iter()
         .filter_map(|t| {
-            let path = path_map.get(&t.id).cloned().unwrap_or_else(|| t.name.clone());
-            let internal = internal_ids.contains(&t.id)
-                || path == INTERNAL_TAGS_ROOT
-                || path.starts_with(&format!("{INTERNAL_TAGS_ROOT}/"));
+            let internal = internal_ids.contains(&t.id);
             if !include_internal && internal {
                 return None;
             }
+            let path = path_map.get(&t.id).cloned().unwrap_or_else(|| t.name.clone());
+            let (item_count, recursive_item_count) = counts.get(&t.id).copied().unwrap_or((0, 0));
             Some(TagEntry {
                 id: t.id,
                 pid: t.pid,
                 name: t.name,
                 path,
                 internal,
-                item_count: t.direct_count,
-                recursive_item_count: t.recursive_count,
+                item_count,
+                recursive_item_count,
             })
         })
         .collect();
@@ -409,7 +453,9 @@ fn query_count(conn: &Connection, sql: &str) -> Result<i64, CliError> {
 
 pub fn get_stats(db_path: &Path, stderr: &mut dyn Write) -> Result<StatsReport, CliError> {
     let (conn, _) = open_for_read(db_path, stderr)?;
-    let internal_ids = load_internal_tag_ids(&conn)?;
+    let nodes = load_tag_nodes(&conn)?;
+    let path_map = build_tag_paths(&nodes);
+    let internal_ids = load_internal_tag_ids(&conn, &nodes, &path_map)?;
 
     let (total_items, obsolete_items, images, videos, audio, other): (
         i64,
@@ -443,9 +489,8 @@ pub fn get_stats(db_path: &Path, stderr: &mut dyn Write) -> Result<StatsReport, 
     let collection_roots = query_count(&conn, "SELECT COUNT(*) FROM AlbumRoots")?;
     let albums = query_count(&conn, "SELECT COUNT(*) FROM Albums")?;
 
-    let total_tags = query_count(&conn, "SELECT COUNT(*) FROM Tags")?;
     let internal_tags = internal_ids.len() as i64;
-    let tags = (total_tags - internal_tags).max(0);
+    let tags = (nodes.len() as i64 - internal_tags).max(0);
 
     let rated_items = query_count(
         &conn,
@@ -456,50 +501,19 @@ pub fn get_stats(db_path: &Path, stderr: &mut dyn Write) -> Result<StatsReport, 
     )?;
     let unrated_items = (total_items - rated_items).max(0);
 
-    let tagged_items = if internal_ids.is_empty() {
-        query_count(
-            &conn,
+    let tag_exclusion = non_internal_tag_filter_sql(&internal_ids, "it.tagid");
+    let tagged_items = query_count(
+        &conn,
+        &format!(
             "SELECT COUNT(DISTINCT it.imageid)
              FROM ImageTags it
              INNER JOIN Images i ON i.id = it.imageid
-             WHERE i.status = 1",
-        )?
-    } else {
-        let mut sorted: Vec<i64> = internal_ids.iter().copied().collect();
-        sorted.sort_unstable();
-        let in_list: String = sorted
-            .iter()
-            .map(i64::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!(
-            "SELECT COUNT(DISTINCT it.imageid)
-             FROM ImageTags it
-             INNER JOIN Images i ON i.id = it.imageid
-             WHERE i.status = 1 AND it.tagid NOT IN ({in_list})"
-        );
-        query_count(&conn, &sql)?
-    };
+             WHERE i.status = 1{tag_exclusion}"
+        ),
+    )?;
     let untagged_items = (total_items - tagged_items).max(0);
 
-    let duplicate_groups = query_count(
-        &conn,
-        "SELECT COUNT(*) FROM (
-            SELECT 1 FROM Images
-            WHERE uniqueHash IS NOT NULL AND uniqueHash != '' AND status = 1
-            GROUP BY uniqueHash, fileSize
-            HAVING COUNT(*) > 1
-        )",
-    )?;
-    let duplicate_items = query_count(
-        &conn,
-        "SELECT COALESCE(SUM(cnt), 0) FROM (
-            SELECT COUNT(*) AS cnt FROM Images
-            WHERE uniqueHash IS NOT NULL AND uniqueHash != '' AND status = 1
-            GROUP BY uniqueHash, fileSize
-            HAVING COUNT(*) > 1
-        )",
-    )?;
+    let (duplicate_groups, duplicate_items) = count_visible_duplicates(&conn)?;
 
     Ok(StatsReport {
         db_path: db_path.display().to_string(),
@@ -531,19 +545,6 @@ fn category_name(category: i64) -> String {
         3 => "audio".to_string(),
         4 => "other".to_string(),
         _ => "unknown".to_string(),
-    }
-}
-
-fn join_item_path(
-    root_path: Option<&str>,
-    relative_path: &str,
-    name: &str,
-) -> Option<String> {
-    let album_dir = join_album_path(root_path, relative_path)?;
-    if album_dir == "/" {
-        Some(format!("/{name}"))
-    } else {
-        Some(format!("{album_dir}/{name}"))
     }
 }
 
@@ -643,6 +644,35 @@ fn normalize_date_bound(raw: &str, end_of_day: bool) -> Result<String, CliError>
     )))
 }
 
+fn resolve_tag_id_by_path(conn: &Connection, tag_path: &str) -> Result<Option<i64>, CliError> {
+    let segments: Vec<&str> = tag_path
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segments.is_empty() {
+        return Err(CliError::Usage(
+            "Invalid --tag value: tag path cannot be empty".to_string(),
+        ));
+    }
+
+    let mut pid = 0i64;
+    for seg in segments {
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM Tags WHERE COALESCE(pid, 0) = ?1 AND name = ?2",
+                rusqlite::params![pid, seg],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(id) = found else {
+            return Ok(None);
+        };
+        pid = id;
+    }
+    Ok(Some(pid))
+}
+
 fn find_internal_tag_ids_by_names(
     conn: &Connection,
     names: &[&str],
@@ -668,30 +698,6 @@ fn find_internal_tag_ids_by_names(
         }
     }
     Ok(out)
-}
-
-fn pick_tag_name(pick: PickLabelFilter) -> &'static str {
-    match pick {
-        PickLabelFilter::None => "Pick Label None",
-        PickLabelFilter::Rejected => "Pick Label Rejected",
-        PickLabelFilter::Pending => "Pick Label Pending",
-        PickLabelFilter::Accepted => "Pick Label Accepted",
-    }
-}
-
-fn color_tag_name(color: ColorLabelFilter) -> &'static str {
-    match color {
-        ColorLabelFilter::None => "Color Label None",
-        ColorLabelFilter::Red => "Color Label Red",
-        ColorLabelFilter::Orange => "Color Label Orange",
-        ColorLabelFilter::Yellow => "Color Label Yellow",
-        ColorLabelFilter::Green => "Color Label Green",
-        ColorLabelFilter::Blue => "Color Label Blue",
-        ColorLabelFilter::Magenta => "Color Label Magenta",
-        ColorLabelFilter::Gray => "Color Label Gray",
-        ColorLabelFilter::Black => "Color Label Black",
-        ColorLabelFilter::White => "Color Label White",
-    }
 }
 
 fn push_internal_label_clause(
@@ -731,101 +737,42 @@ fn push_internal_label_clause(
     }
 }
 
-fn resolve_tag_id_by_path(conn: &Connection, tag_path: &str) -> Result<Option<i64>, CliError> {
-    let segments: Vec<&str> = tag_path
-        .split('/')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if segments.is_empty() {
-        return Err(CliError::Usage(
-            "Invalid --tag value: tag path cannot be empty".to_string(),
-        ));
-    }
-
-    let mut pid = 0i64;
-    for seg in segments {
-        let found: Option<i64> = conn
-            .query_row(
-                "SELECT id FROM Tags WHERE COALESCE(pid, 0) = ?1 AND name = ?2",
-                rusqlite::params![pid, seg],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(id) = found else {
-            return Ok(None);
-        };
-        pid = id;
-    }
-    Ok(Some(pid))
-}
-
 fn internal_label_maps(
-    tags: &[RawTag],
+    nodes: &[TagNode],
     internal_ids: &HashSet<i64>,
 ) -> (HashMap<i64, &'static str>, HashMap<i64, &'static str>) {
     let mut pick_by_id = HashMap::new();
     let mut color_by_id = HashMap::new();
 
-    for t in tags {
-        if !internal_ids.contains(&t.id) {
+    for node in nodes {
+        if !internal_ids.contains(&node.id) {
             continue;
         }
-        match t.name.as_str() {
-            "Pick Label None" => {
-                pick_by_id.insert(t.id, "none");
-            }
-            "Pick Label Rejected" => {
-                pick_by_id.insert(t.id, "rejected");
-            }
-            "Pick Label Pending" => {
-                pick_by_id.insert(t.id, "pending");
-            }
-            "Pick Label Accepted" => {
-                pick_by_id.insert(t.id, "accepted");
-            }
-            "Color Label None" => {
-                color_by_id.insert(t.id, "none");
-            }
-            "Color Label Red" => {
-                color_by_id.insert(t.id, "red");
-            }
-            "Color Label Orange" => {
-                color_by_id.insert(t.id, "orange");
-            }
-            "Color Label Yellow" => {
-                color_by_id.insert(t.id, "yellow");
-            }
-            "Color Label Green" => {
-                color_by_id.insert(t.id, "green");
-            }
-            "Color Label Blue" => {
-                color_by_id.insert(t.id, "blue");
-            }
-            "Color Label Magenta" => {
-                color_by_id.insert(t.id, "magenta");
-            }
-            "Color Label Gray" => {
-                color_by_id.insert(t.id, "gray");
-            }
-            "Color Label Black" => {
-                color_by_id.insert(t.id, "black");
-            }
-            "Color Label White" => {
-                color_by_id.insert(t.id, "white");
-            }
-            _ => {}
+        if let Some((_, key, _)) = PickLabelFilter::ALL
+            .iter()
+            .find(|(_, _, tag)| *tag == node.name)
+        {
+            pick_by_id.insert(node.id, *key);
+        } else if let Some((_, key, _)) = ColorLabelFilter::ALL
+            .iter()
+            .find(|(_, _, tag)| *tag == node.name)
+        {
+            color_by_id.insert(node.id, *key);
         }
     }
 
     (pick_by_id, color_by_id)
 }
 
-pub fn query_items(
+pub fn stream_query_items<F>(
     db_path: &Path,
     opts: &QueryOptions,
     stderr: &mut dyn Write,
-) -> Result<Vec<QueryItem>, CliError> {
+    mut on_item: F,
+) -> Result<(), CliError>
+where
+    F: FnMut(QueryItem) -> Result<(), CliError>,
+{
     let rating_filter = opts
         .rating
         .as_deref()
@@ -841,9 +788,26 @@ pub fn query_items(
         .as_deref()
         .map(|s| normalize_date_bound(s, true))
         .transpose()?;
+    let camera_pat = match &opts.camera {
+        Some(cam) => {
+            let trimmed = cam.trim();
+            if trimmed.is_empty() {
+                return Err(CliError::Usage(
+                    "Invalid --camera value: search substring cannot be empty".to_string(),
+                ));
+            }
+            Some(format!(
+                "%{}%",
+                escape_like_pattern(&trimmed.to_ascii_lowercase())
+            ))
+        }
+        None => None,
+    };
 
     let (conn, _) = open_for_read(db_path, stderr)?;
-    let internal_ids = load_internal_tag_ids(&conn)?;
+    let nodes = load_tag_nodes(&conn)?;
+    let path_map = build_tag_paths(&nodes);
+    let internal_ids = load_internal_tag_ids(&conn, &nodes, &path_map)?;
 
     let mut clauses: Vec<String> = Vec::new();
     let mut bind_params: Vec<SqlValue> = Vec::new();
@@ -864,7 +828,7 @@ pub fn query_items(
 
     if let Some(tag_path) = &opts.tag {
         let Some(tag_id) = resolve_tag_id_by_path(&conn, tag_path)? else {
-            return Ok(Vec::new());
+            return Ok(());
         };
         clauses.push(
             "EXISTS (SELECT 1 FROM ImageTags it WHERE it.imageid = i.id AND (it.tagid = ? OR it.tagid IN (SELECT tt.id FROM TagsTree tt WHERE tt.pid = ?)))".to_string(),
@@ -884,7 +848,9 @@ pub fn query_items(
                 bind_params.push(SqlValue::Integer(v));
             }
             RatingFilter::Le(v) => {
-                clauses.push("ii.rating IS NOT NULL AND ii.rating >= 0 AND ii.rating <= ?".to_string());
+                clauses.push(
+                    "ii.rating IS NOT NULL AND ii.rating >= 0 AND ii.rating <= ?".to_string(),
+                );
                 bind_params.push(SqlValue::Integer(v));
             }
             RatingFilter::Gt(v) => {
@@ -892,7 +858,9 @@ pub fn query_items(
                 bind_params.push(SqlValue::Integer(v));
             }
             RatingFilter::Lt(v) => {
-                clauses.push("ii.rating IS NOT NULL AND ii.rating >= 0 AND ii.rating < ?".to_string());
+                clauses.push(
+                    "ii.rating IS NOT NULL AND ii.rating >= 0 AND ii.rating < ?".to_string(),
+                );
                 bind_params.push(SqlValue::Integer(v));
             }
             RatingFilter::Range(lo, hi) => {
@@ -914,10 +882,10 @@ pub fn query_items(
             &mut bind_params,
             &pick_ids,
             PICK_LABEL_TAGS,
-            pick_tag_name(pick),
+            pick.tag_name(),
             pick == PickLabelFilter::None,
         ) {
-            return Ok(Vec::new());
+            return Ok(());
         }
     }
 
@@ -928,10 +896,10 @@ pub fn query_items(
             &mut bind_params,
             &color_ids,
             COLOR_LABEL_TAGS,
-            color_tag_name(color),
+            color.tag_name(),
             color == ColorLabelFilter::None,
         ) {
-            return Ok(Vec::new());
+            return Ok(());
         }
     }
 
@@ -945,14 +913,7 @@ pub fn query_items(
         bind_params.push(SqlValue::Text(before));
     }
 
-    if let Some(cam) = &opts.camera {
-        let trimmed = cam.trim();
-        if trimmed.is_empty() {
-            return Err(CliError::Usage(
-                "Invalid --camera value: search substring cannot be empty".to_string(),
-            ));
-        }
-        let pat = format!("%{}%", escape_like_pattern(&trimmed.to_ascii_lowercase()));
+    if let Some(pat) = camera_pat {
         clauses.push(
             "(LOWER(COALESCE(im.make, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(im.model, '')) LIKE ? ESCAPE '\\' OR LOWER(TRIM(COALESCE(im.make, '') || ' ' || COALESCE(im.model, ''))) LIKE ? ESCAPE '\\')".to_string(),
         );
@@ -977,22 +938,10 @@ pub fn query_items(
     }
 
     if opts.untagged {
-        if internal_ids.is_empty() {
-            clauses.push(
-                "NOT EXISTS (SELECT 1 FROM ImageTags it WHERE it.imageid = i.id)".to_string(),
-            );
-        } else {
-            let mut sorted: Vec<i64> = internal_ids.iter().copied().collect();
-            sorted.sort_unstable();
-            let in_list: String = sorted
-                .iter()
-                .map(i64::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            clauses.push(format!(
-                "NOT EXISTS (SELECT 1 FROM ImageTags it WHERE it.imageid = i.id AND it.tagid NOT IN ({in_list}))"
-            ));
-        }
+        let tag_exclusion = non_internal_tag_filter_sql(&internal_ids, "it.tagid");
+        clauses.push(format!(
+            "NOT EXISTS (SELECT 1 FROM ImageTags it WHERE it.imageid = i.id{tag_exclusion})"
+        ));
     }
 
     let where_sql = if clauses.is_empty() {
@@ -1037,8 +986,8 @@ pub fn query_items(
             ip.latitudeNumber,
             ip.longitudeNumber
          FROM Images i
-         INNER JOIN Albums a ON a.id = i.album
-         INNER JOIN AlbumRoots ar ON ar.id = a.albumRoot
+         LEFT JOIN Albums a ON a.id = i.album
+         LEFT JOIN AlbumRoots ar ON ar.id = a.albumRoot
          LEFT JOIN ImageInformation ii ON ii.imageid = i.id
          LEFT JOIN ImageMetadata im ON im.imageid = i.id
          LEFT JOIN ImagePositions ip ON ip.imageid = i.id
@@ -1047,104 +996,86 @@ pub fn query_items(
          {limit_sql}"
     );
 
+    let (pick_by_id, color_by_id) = internal_label_maps(&nodes, &internal_ids);
     let mut stmt = conn.prepare(&sql)?;
-    let mut items: Vec<QueryItem> = stmt
-        .query_map(params_from_iter(bind_params), |row| {
-            let album_relative: String = row.get(3)?;
-            let name: String = row.get(4)?;
-            let identifier: Option<String> = row.get(5)?;
-            let specific_path: Option<String> = row.get(6)?;
-            let resolved_root =
-                resolve_album_root_path(identifier.as_deref(), specific_path.as_deref());
-            let full_path = join_item_path(resolved_root.as_deref(), &album_relative, &name);
-            let raw_rating: Option<i64> = row.get(9)?;
-            let rating = raw_rating.filter(|&r| r >= 0);
-            let lat: Option<f64> = row.get(18)?;
-            let lon: Option<f64> = row.get(19)?;
-            let has_gps = lat.is_some() && lon.is_some();
+    let mut tag_lookup = conn.prepare("SELECT tagid FROM ImageTags WHERE imageid = ?1")?;
 
-            Ok(QueryItem {
-                id: row.get(0)?,
-                album_root_id: row.get(1)?,
-                album_id: row.get(2)?,
-                album: album_relative,
-                name,
-                full_path,
-                status: row.get(7)?,
-                category: category_name(row.get(8)?),
-                rating,
-                pick: "none".to_string(),
-                color: "none".to_string(),
-                tags: Vec::new(),
-                creation_date: row.get(10)?,
-                width: row.get(11)?,
-                height: row.get(12)?,
-                format: row.get(13)?,
-                make: row.get(14)?,
-                model: row.get(15)?,
-                unique_hash: row.get(16)?,
-                file_size: row.get(17)?,
-                has_gps,
-                latitude: lat,
-                longitude: lon,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+    let rows = stmt.query_map(params_from_iter(bind_params), |row| {
+        let id: i64 = row.get(0)?;
+        let album_root_id: Option<i64> = row.get(1)?;
+        let album_id: Option<i64> = row.get(2)?;
+        let album: Option<String> = row.get(3)?;
+        let name: String = row.get(4)?;
+        let identifier: Option<String> = row.get(5)?;
+        let specific_path: Option<String> = row.get(6)?;
+        let resolved_root =
+            resolve_album_root_path(identifier.as_deref(), specific_path.as_deref());
+        let full_path = join_item_path(resolved_root.as_deref(), album.as_deref(), &name);
+        let raw_rating: Option<i64> = row.get(9)?;
+        let rating = raw_rating.filter(|&r| r >= 0);
+        let lat: Option<f64> = row.get(18)?;
+        let lon: Option<f64> = row.get(19)?;
+        let has_gps = lat.is_some() && lon.is_some();
 
-    if items.is_empty() {
-        return Ok(items);
-    }
+        Ok(QueryItem {
+            id,
+            album_root_id,
+            album_id,
+            album,
+            name,
+            full_path,
+            status: row.get(7)?,
+            category: category_name(row.get(8)?),
+            rating,
+            pick: "none".to_string(),
+            color: "none".to_string(),
+            tags: Vec::new(),
+            creation_date: row.get(10)?,
+            width: row.get(11)?,
+            height: row.get(12)?,
+            format: row.get(13)?,
+            make: row.get(14)?,
+            model: row.get(15)?,
+            unique_hash: row.get(16)?,
+            file_size: row.get(17)?,
+            has_gps,
+            latitude: lat,
+            longitude: lon,
+        })
+    })?;
 
-    let mut tag_stmt = conn.prepare("SELECT id, COALESCE(pid, 0), name FROM Tags ORDER BY id")?;
-    let raw_tags: Vec<RawTag> = tag_stmt
-        .query_map([], |row| {
-            Ok(RawTag {
-                id: row.get(0)?,
-                pid: row.get(1)?,
-                name: row.get(2)?,
-                direct_count: 0,
-                recursive_count: 0,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    let path_map = build_tag_paths(&raw_tags);
-    let (pick_by_id, color_by_id) = internal_label_maps(&raw_tags, &internal_ids);
-
-    let item_id_list: String = items
-        .iter()
-        .map(|it| it.id.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-    let mut it_stmt = conn.prepare(&format!(
-        "SELECT imageid, tagid FROM ImageTags WHERE imageid IN ({item_id_list})"
-    ))?;
-
-    let mut item_idx: HashMap<i64, usize> = HashMap::with_capacity(items.len());
-    for (idx, item) in items.iter().enumerate() {
-        item_idx.insert(item.id, idx);
-    }
-
-    let rows = it_stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
     for row in rows {
-        let (image_id, tag_id) = row?;
-        let Some(&idx) = item_idx.get(&image_id) else {
-            continue;
-        };
-        if let Some(&pick) = pick_by_id.get(&tag_id) {
-            items[idx].pick = pick.to_string();
-        } else if let Some(&color) = color_by_id.get(&tag_id) {
-            items[idx].color = color.to_string();
-        } else if !internal_ids.contains(&tag_id) {
-            if let Some(path) = path_map.get(&tag_id) {
-                items[idx].tags.push(path.clone());
+        let mut item = row?;
+        let tag_rows = tag_lookup.query_map([item.id], |r| r.get::<_, i64>(0))?;
+        for tr in tag_rows {
+            let tag_id = tr?;
+            if let Some(&pick) = pick_by_id.get(&tag_id) {
+                item.pick = pick.to_string();
+            } else if let Some(&color) = color_by_id.get(&tag_id) {
+                item.color = color.to_string();
+            } else if !internal_ids.contains(&tag_id) {
+                if let Some(path) = path_map.get(&tag_id) {
+                    item.tags.push(path.clone());
+                }
             }
         }
-    }
-
-    for item in &mut items {
         item.tags.sort();
         item.tags.dedup();
+        on_item(item)?;
     }
 
+    Ok(())
+}
+
+pub fn query_items(
+    db_path: &Path,
+    opts: &QueryOptions,
+    stderr: &mut dyn Write,
+) -> Result<Vec<QueryItem>, CliError> {
+    let mut items = Vec::new();
+    stream_query_items(db_path, opts, stderr, |item| {
+        items.push(item);
+        Ok(())
+    })?;
     Ok(items)
 }

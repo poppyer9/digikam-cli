@@ -597,3 +597,63 @@ fn query_filters_rating_pick_color_dates_camera_gps_duplicates_and_validates_inp
     let (code, _out, _err) = run_cli(&["--db", db_str, "query", "--color", "purple"]);
     assert_eq!(code, 2);
 }
+
+#[test]
+fn query_include_obsolete_handles_null_album_and_albums_ndjson_includes_roots() {
+    let (_tmp, db, _root) = setup_sample_catalog();
+    let db_str = db.to_str().unwrap();
+
+    // Simulate digiKam CoreDB obsolete/trashed row with album = NULL and orphan TagProperties
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO Images (album, name, status, category, fileSize, uniqueHash)
+             VALUES (NULL, 'orphan_trashed.png', 3, 1, 1234, 'deadbeef')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO TagProperties (tagid, property, value) VALUES (999999, 'internalTag', '')",
+            [],
+        )
+        .unwrap();
+    }
+
+    // Default query hides NULL-album obsolete item
+    let (code, stdout, stderr) = run_cli(&["--db", db_str, "--json", "query"]);
+    assert_eq!(code, 0, "query failed: stderr={stderr}");
+    let items: Vec<Value> = serde_json::from_str(&stdout).unwrap();
+    assert!(!items.iter().any(|i| i["name"] == "orphan_trashed.png"));
+
+    // --include-obsolete includes NULL-album item with null album/full_path
+    let (code, stdout, stderr) =
+        run_cli(&["--db", db_str, "--json", "query", "--include-obsolete"]);
+    assert_eq!(code, 0, "query --include-obsolete failed: stderr={stderr}");
+    let all_items: Vec<Value> = serde_json::from_str(&stdout).unwrap();
+    let orphan = all_items
+        .iter()
+        .find(|i| i["name"] == "orphan_trashed.png")
+        .expect("NULL-album obsolete item should be returned with --include-obsolete");
+    assert_eq!(orphan["status"], 3);
+    assert!(orphan["album"].is_null());
+    assert!(orphan["full_path"].is_null());
+
+    // stats remains consistent despite orphan TagProperties row
+    let (code, stdout, stderr) = run_cli(&["--db", db_str, "--json", "stats"]);
+    assert_eq!(code, 0, "stats failed: stderr={stderr}");
+    let stats: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(stats["tags"], 5);
+    assert_eq!(stats["internal_tags"], 15);
+
+    // albums --ndjson emits both collection_root and album records
+    let (code, ndjson_out, stderr) = run_cli(&["--db", db_str, "--ndjson", "albums"]);
+    assert_eq!(code, 0, "albums --ndjson failed: stderr={stderr}");
+    let records: Vec<Value> = ndjson_out
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(records.iter().any(|r| r["kind"] == "collection_root"));
+    assert!(records
+        .iter()
+        .any(|r| r["kind"] == "album" && r["relative_path"] == "/2026/tokyo"));
+}
