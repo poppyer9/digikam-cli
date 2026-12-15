@@ -53,6 +53,7 @@ Global flags: `--db <path>` (or `DIGIKAM_DB`), `--json`, `--ndjson`, `--quiet`.
   - Rewrites `AlbumRoots.identifier`, `specificPath`, and `caseSensitivity` via pure CLI flags:
     - `--from <path-or-root-id> --to <target-path> --type network|local-uuid|local-path [--uuid <uuid>] [--case-sensitive true|false]`
   - Targets Linux & macOS (`networkshareid:?mountpath=...`, `volumeid:?uuid=...`, `volumeid:?path=...`).
+- `backup <dest-path>` — Create a consistent, WAL-safe point-in-time snapshot of `digikam4.db` via SQLite `VACUUM INTO` / Online Backup API (also available via `--backup` on mutating commands for instant rollback after logical/agent mistakes).
 - `doctor` — Validate schema version, `PRAGMA integrity_check`, WAL state, orphaned rows, broken `AlbumRoots` paths, and duplicate **Content Fingerprints**.
 
 ### Query (Read-Only)
@@ -77,7 +78,7 @@ All item-mutating commands (`tag add/remove`, `rate`, `label`, `caption`, `move`
 1. **Multiple positional targets** (`101 102 103`),
 2. **`--ids-from-stdin`** (newline-separated IDs, JSON array of IDs, or `query --json`/`--ndjson` objects with an `id` field),
 3. **JSON manifest on stdin** for `rename --manifest -` (and `move --manifest -` for multi-destination batch moves),
-4. **Pre-flight validation before any disk write** (verify all sources exist, no destination collisions, writable targets) + **single SQLite transaction** for Catalog updates,
+4. **Pre-flight validation before any disk write** (verify all sources exist, no destination collisions including paired `.xmp` **Sidecars**, writable targets) + **compensating disk rollback** on mid-batch OS rename errors + **single SQLite `BEGIN IMMEDIATE` transaction** for Catalog updates,
 5. **`--dry-run`** returning the exact planned changes in JSON or table format.
 
 ---
