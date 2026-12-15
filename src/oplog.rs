@@ -92,6 +92,23 @@ pub struct SidecarMove {
     pub dst_path: String,
 }
 
+fn format_item_path_op(
+    verb: &str,
+    item_id: i64,
+    src_path: &str,
+    dst_path: &str,
+    sidecars: &[SidecarMove],
+) -> String {
+    if sidecars.is_empty() {
+        format!("item #{item_id}  {verb}: {src_path} -> {dst_path}")
+    } else {
+        format!(
+            "item #{item_id}  {verb}: {src_path} -> {dst_path} (+{} sidecar(s))",
+            sidecars.len()
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum JournalOp {
@@ -376,32 +393,14 @@ impl JournalOp {
                 dst_path,
                 sidecars,
                 ..
-            } => {
-                if sidecars.is_empty() {
-                    format!("item #{item_id}  move: {src_path} -> {dst_path}")
-                } else {
-                    format!(
-                        "item #{item_id}  move: {src_path} -> {dst_path} (+{} sidecar(s))",
-                        sidecars.len()
-                    )
-                }
-            }
+            } => format_item_path_op("move", *item_id, src_path, dst_path, sidecars),
             Self::RenameItem {
                 item_id,
                 src_path,
                 dst_path,
                 sidecars,
                 ..
-            } => {
-                if sidecars.is_empty() {
-                    format!("item #{item_id}  rename: {src_path} -> {dst_path}")
-                } else {
-                    format!(
-                        "item #{item_id}  rename: {src_path} -> {dst_path} (+{} sidecar(s))",
-                        sidecars.len()
-                    )
-                }
-            }
+            } => format_item_path_op("rename", *item_id, src_path, dst_path, sidecars),
         }
     }
 }

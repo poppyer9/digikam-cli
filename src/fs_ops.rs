@@ -26,6 +26,16 @@ struct RenameManifestEntry {
     name: String,
 }
 
+struct MoveTarget {
+    item_id: i64,
+    album_rel: String,
+}
+
+struct RenameTarget {
+    item_id: i64,
+    new_name: String,
+}
+
 #[derive(Debug, Clone)]
 struct ItemLocation {
     album_id: i64,
@@ -55,7 +65,7 @@ impl DiskPlan {
 }
 
 pub(crate) struct DiskRollbackGuard {
-    completed_renames: Vec<(PathBuf, PathBuf)>,
+    completed_renames: Vec<DiskRenameStep>,
     created_dirs: Vec<PathBuf>,
     armed: bool,
 }
@@ -79,12 +89,12 @@ impl DiskRollbackGuard {
         }
         self.armed = false;
         let mut errors = Vec::new();
-        for (from, to) in self.completed_renames.drain(..).rev() {
-            if let Err(err) = fs::rename(&to, &from) {
+        for step in self.completed_renames.drain(..).rev() {
+            if let Err(err) = fs::rename(&step.dst, &step.src) {
                 errors.push(format!(
                     "failed to restore '{}' -> '{}': {err}",
-                    to.display(),
-                    from.display()
+                    step.dst.display(),
+                    step.src.display()
                 ));
             }
         }
@@ -162,9 +172,7 @@ pub(crate) fn execute_disk_plan(plan: &DiskPlan) -> Result<DiskRollbackGuard, Cl
                 step.dst.display()
             )));
         }
-        guard
-            .completed_renames
-            .push((step.src.clone(), step.dst.clone()));
+        guard.completed_renames.push(step.clone());
     }
 
     Ok(guard)
@@ -277,21 +285,25 @@ fn resolve_item_location(conn: &Connection, item_id: i64) -> Result<ItemLocation
     })
 }
 
+fn ensure_dir_writable(dir: &Path, role: &str) -> Result<(), CliError> {
+    if !dir.is_dir() {
+        return Err(CliError::AlreadyExists(format!(
+            "{role} '{}' exists on disk and is not a directory",
+            dir.display()
+        )));
+    }
+    if fs::metadata(dir)?.permissions().readonly() {
+        return Err(CliError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{role} directory '{}' is read-only", dir.display()),
+        )));
+    }
+    Ok(())
+}
+
 fn ensure_dir_writable_or_creatable(dir: &Path, create_album: bool) -> Result<(), CliError> {
     if dir.exists() {
-        if !dir.is_dir() {
-            return Err(CliError::AlreadyExists(format!(
-                "Destination '{}' exists on disk and is not a directory",
-                dir.display()
-            )));
-        }
-        if fs::metadata(dir)?.permissions().readonly() {
-            return Err(CliError::Io(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("Destination directory '{}' is read-only", dir.display()),
-            )));
-        }
-        return Ok(());
+        return ensure_dir_writable(dir, "Destination");
     }
 
     if !create_album {
@@ -304,19 +316,7 @@ fn ensure_dir_writable_or_creatable(dir: &Path, create_album: bool) -> Result<()
     let mut cur = dir.parent();
     while let Some(p) = cur {
         if p.exists() {
-            if !p.is_dir() {
-                return Err(CliError::AlreadyExists(format!(
-                    "Ancestor '{}' exists on disk and is not a directory",
-                    p.display()
-                )));
-            }
-            if fs::metadata(p)?.permissions().readonly() {
-                return Err(CliError::Io(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!("Parent directory '{}' is read-only", p.display()),
-                )));
-            }
-            return Ok(());
+            return ensure_dir_writable(p, "Parent");
         }
         cur = p.parent();
     }
@@ -369,20 +369,25 @@ fn discover_paired_sidecars(
         });
     }
 
-    let src_base = src_media.with_extension("xmp");
-    if src_base != *src_media && src_base != src_dot && fs::symlink_metadata(&src_base).is_ok() {
-        let dst_base = dst_media.with_extension("xmp");
-        if dst_base == *dst_media || dst_base == dst_dot {
-            return Err(CliError::Usage(format!(
-                "Target path '{}' conflicts with paired sidecar '{}'",
-                dst_media.display(),
-                dst_base.display()
-            )));
+    if src_media.extension().is_some() {
+        let src_base = src_media.with_extension("xmp");
+        if src_base != *src_media
+            && src_base != src_dot
+            && fs::symlink_metadata(&src_base).is_ok()
+        {
+            let dst_base = dst_media.with_extension("xmp");
+            if dst_base == *dst_media || dst_base == dst_dot {
+                return Err(CliError::Usage(format!(
+                    "Target path '{}' conflicts with paired sidecar '{}'",
+                    dst_media.display(),
+                    dst_base.display()
+                )));
+            }
+            sidecars.push(SidecarMove {
+                src_path: src_base.display().to_string(),
+                dst_path: dst_base.display().to_string(),
+            });
         }
-        sidecars.push(SidecarMove {
-            src_path: src_base.display().to_string(),
-            dst_path: dst_base.display().to_string(),
-        });
     }
 
     Ok(sidecars)
@@ -414,6 +419,8 @@ fn validate_and_build_disk_plan(
                 )));
             }
         }
+        let src_dir = item.src_path.parent().unwrap_or_else(|| Path::new("."));
+        ensure_dir_writable(src_dir, "Source")?;
         let dst_dir = item.dst_path.parent().unwrap_or_else(|| Path::new("."));
         ensure_dir_writable_or_creatable(dst_dir, create_album)?;
         if !dst_dir.exists() && seen_dirs_to_create.insert(dst_dir.to_path_buf()) {
@@ -561,40 +568,101 @@ fn next_stage_path(src: &Path, counter: &mut usize, blocked: &HashSet<PathBuf>) 
     }
 }
 
-fn order_disk_renames(steps: Vec<DiskRenameStep>) -> Result<Vec<DiskRenameStep>, CliError> {
-    let mut pending: Vec<DiskRenameStep> = steps
-        .into_iter()
-        .filter(|s| s.src != s.dst)
-        .collect();
-    let mut occupied: HashSet<PathBuf> = pending.iter().map(|s| s.src.clone()).collect();
-    let mut all_targets: HashSet<PathBuf> = pending.iter().map(|s| s.dst.clone()).collect();
-    all_targets.extend(occupied.iter().cloned());
-
-    let mut ordered = Vec::with_capacity(pending.len() + 2);
-    let mut stage_counter = 0usize;
+/// Generic cycle-breaking topological execution for `src_key -> dst_key` mutations.
+/// Executes any step whose `dst_key` is not currently occupied; breaks cycles by staging `pending[0]`.
+fn run_acyclic_with_staging<K, T, FSrc, FDst, FStage, FEmit>(
+    mut pending: Vec<T>,
+    src_key: FSrc,
+    dst_key: FDst,
+    mut make_stage: FStage,
+    mut emit: FEmit,
+) -> Result<(), CliError>
+where
+    K: Eq + std::hash::Hash + Clone,
+    FSrc: Fn(&T) -> K,
+    FDst: Fn(&T) -> K,
+    FStage: FnMut(&mut T, &HashSet<K>) -> Result<(K, Option<T>), CliError>,
+    FEmit: FnMut(T) -> Result<(), CliError>,
+{
+    let mut occupied: HashSet<K> = pending.iter().map(&src_key).collect();
 
     while !pending.is_empty() {
-        if let Some(pos) = pending.iter().position(|s| !occupied.contains(&s.dst)) {
-            let step = pending.swap_remove(pos);
-            occupied.remove(&step.src);
-            occupied.insert(step.dst.clone());
-            ordered.push(step);
+        if let Some(pos) = pending.iter().position(|item| !occupied.contains(&dst_key(item))) {
+            let item = pending.swap_remove(pos);
+            let s = src_key(&item);
+            let d = dst_key(&item);
+            occupied.remove(&s);
+            occupied.insert(d);
+            emit(item)?;
         } else {
-            // Break cycle by staging the first remaining source to a temp path in the same dir.
-            let stage = next_stage_path(&pending[0].src, &mut stage_counter, &all_targets);
-            let orig_src = pending[0].src.clone();
-            occupied.remove(&orig_src);
-            occupied.insert(stage.clone());
-            all_targets.insert(stage.clone());
-            ordered.push(DiskRenameStep {
-                src: orig_src,
-                dst: stage.clone(),
-            });
-            pending[0].src = stage;
+            let old_key = src_key(&pending[0]);
+            let (stage_key, extra_emit) = make_stage(&mut pending[0], &occupied)?;
+            occupied.remove(&old_key);
+            occupied.insert(stage_key);
+            if let Some(step) = extra_emit {
+                emit(step)?;
+            }
         }
     }
 
+    Ok(())
+}
+
+fn order_disk_renames(steps: Vec<DiskRenameStep>) -> Result<Vec<DiskRenameStep>, CliError> {
+    let pending: Vec<DiskRenameStep> = steps.into_iter().filter(|s| s.src != s.dst).collect();
+    let mut all_targets: HashSet<PathBuf> = pending
+        .iter()
+        .flat_map(|s| [s.src.clone(), s.dst.clone()])
+        .collect();
+    let mut ordered = Vec::with_capacity(pending.len() + 2);
+    let mut stage_counter = 0usize;
+
+    run_acyclic_with_staging(
+        pending,
+        |s| s.src.clone(),
+        |s| s.dst.clone(),
+        |first, _occupied| {
+            let stage = next_stage_path(&first.src, &mut stage_counter, &all_targets);
+            let orig_src = std::mem::replace(&mut first.src, stage.clone());
+            all_targets.insert(stage.clone());
+            Ok((
+                stage.clone(),
+                Some(DiskRenameStep {
+                    src: orig_src,
+                    dst: stage,
+                }),
+            ))
+        },
+        |step| {
+            ordered.push(step);
+            Ok(())
+        },
+    )?;
+
     Ok(ordered)
+}
+
+fn resolve_existing_album_id(
+    conn: &Connection,
+    album_root_id: i64,
+    album_id_opt: Option<i64>,
+    album_rel: &str,
+) -> Result<Option<i64>, CliError> {
+    if let Some(id) = album_id_opt.filter(|&id| id > 0) {
+        if let Some(found) = conn
+            .query_row("SELECT id FROM Albums WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?
+        {
+            return Ok(Some(found));
+        }
+    }
+    Ok(conn
+        .query_row(
+            "SELECT id FROM Albums WHERE albumRoot = ?1 AND relativePath = ?2",
+            params![album_root_id, album_rel],
+            |r| r.get(0),
+        )
+        .optional()?)
 }
 
 fn ensure_album_path_in_tx(
@@ -602,14 +670,7 @@ fn ensure_album_path_in_tx(
     album_root_id: i64,
     album_rel: &str,
 ) -> Result<i64, CliError> {
-    if let Some(id) = tx
-        .query_row(
-            "SELECT id FROM Albums WHERE albumRoot = ?1 AND relativePath = ?2",
-            params![album_root_id, album_rel],
-            |r| r.get(0),
-        )
-        .optional()?
-    {
+    if let Some(id) = resolve_existing_album_id(tx, album_root_id, None, album_rel)? {
         return Ok(id);
     }
 
@@ -651,6 +712,7 @@ fn read_manifest_json<T: DeserializeOwned>(
     manifest_src: &str,
     stdin: &mut dyn Read,
     label: &str,
+    get_id: impl Fn(&T) -> i64,
 ) -> Result<Vec<T>, CliError> {
     let raw = if manifest_src == "-" {
         let mut buf = String::new();
@@ -672,13 +734,27 @@ fn read_manifest_json<T: DeserializeOwned>(
     if entries.is_empty() {
         return Err(CliError::Usage(format!("{label} manifest cannot be empty")));
     }
+    let mut seen_ids = HashSet::new();
+    for entry in &entries {
+        let id = get_id(entry);
+        if id <= 0 {
+            return Err(CliError::Usage(format!(
+                "Invalid item ID {id} in {label} manifest (must be positive)"
+            )));
+        }
+        if !seen_ids.insert(id) {
+            return Err(CliError::Usage(format!(
+                "Duplicate item ID {id} in {label} manifest"
+            )));
+        }
+    }
     Ok(entries)
 }
 
 fn mutate_move_targets(
     db_path: &Path,
     command: String,
-    targets: &[(i64, String)],
+    targets: &[MoveTarget],
     create_album: bool,
     opts: &MutationOptions<'_>,
     stderr: &mut dyn Write,
@@ -693,40 +769,40 @@ fn mutate_move_targets(
             let mut planned = Vec::new();
             let mut album_cache: HashMap<(i64, String), Option<i64>> = HashMap::new();
 
-            for (item_id, target_album_rel) in targets {
-                let loc = resolve_item_location(conn, *item_id)?;
-                if loc.album_rel == *target_album_rel {
+            for target in targets {
+                let loc = resolve_item_location(conn, target.item_id)?;
+                if loc.album_rel == target.album_rel {
                     continue;
                 }
-                let cache_key = (loc.album_root_id, target_album_rel.clone());
+                let cache_key = (loc.album_root_id, target.album_rel.clone());
                 let after_album_id = if let Some(cached) = album_cache.get(&cache_key) {
                     *cached
                 } else {
-                    let found: Option<i64> = conn
-                        .query_row(
-                            "SELECT id FROM Albums WHERE albumRoot = ?1 AND relativePath = ?2",
-                            params![loc.album_root_id, target_album_rel],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
+                    let found = resolve_existing_album_id(
+                        conn,
+                        loc.album_root_id,
+                        None,
+                        &target.album_rel,
+                    )?;
                     if found.is_none() && !create_album {
                         return Err(CliError::NotFound(format!(
-                            "Destination Album '{target_album_rel}' does not exist in Catalog (pass --create-album to create it)"
+                            "Destination Album '{}' does not exist in Catalog (pass --create-album to create it)",
+                            target.album_rel
                         )));
                     }
                     album_cache.insert(cache_key, found);
                     found
                 };
 
-                let dst_path = join_album_dir(&loc.root_path, target_album_rel).join(&loc.name);
+                let dst_path = join_album_dir(&loc.root_path, &target.album_rel).join(&loc.name);
                 let sidecars = discover_paired_sidecars(&loc.src_path, &dst_path)?;
                 planned.push(PlannedFsItem {
-                    item_id: *item_id,
+                    item_id: target.item_id,
                     album_root_id: loc.album_root_id,
                     before_album_id: loc.album_id,
                     before_album_rel: loc.album_rel,
                     after_album_id,
-                    after_album_rel: target_album_rel.clone(),
+                    after_album_rel: target.album_rel.clone(),
                     before_name: loc.name.clone(),
                     after_name: loc.name,
                     src_path: loc.src_path,
@@ -771,9 +847,12 @@ pub fn mutate_move_to(
             "No item IDs provided; pass positional IDs or --ids-from-stdin".to_string(),
         ));
     }
-    let targets: Vec<(i64, String)> = item_ids
+    let targets: Vec<MoveTarget> = item_ids
         .iter()
-        .map(|&id| (id, target_album_rel.clone()))
+        .map(|&item_id| MoveTarget {
+            item_id,
+            album_rel: target_album_rel.clone(),
+        })
         .collect();
     let command = format!("move --to {target_album_rel}");
     mutate_move_targets(db_path, command, &targets, create_album, opts, stderr)
@@ -787,24 +866,14 @@ pub fn mutate_move_manifest(
     stdin: &mut dyn Read,
     stderr: &mut dyn Write,
 ) -> Result<MutationReport, CliError> {
-    let entries: Vec<MoveManifestEntry> = read_manifest_json(manifest_src, stdin, "move")?;
-    let mut seen_ids = HashSet::new();
+    let entries: Vec<MoveManifestEntry> =
+        read_manifest_json(manifest_src, stdin, "move", |e: &MoveManifestEntry| e.id)?;
     let mut targets = Vec::with_capacity(entries.len());
     for entry in entries {
-        if entry.id <= 0 {
-            return Err(CliError::Usage(format!(
-                "Invalid item ID {} in move manifest (must be positive)",
-                entry.id
-            )));
-        }
-        if !seen_ids.insert(entry.id) {
-            return Err(CliError::Usage(format!(
-                "Duplicate item ID {} in move manifest",
-                entry.id
-            )));
-        }
-        let album = normalize_album_rel(&entry.album)?;
-        targets.push((entry.id, album));
+        targets.push(MoveTarget {
+            item_id: entry.id,
+            album_rel: normalize_album_rel(&entry.album)?,
+        });
     }
     let command = format!("move --manifest {manifest_src}");
     mutate_move_targets(db_path, command, &targets, create_album, opts, stderr)
@@ -813,7 +882,7 @@ pub fn mutate_move_manifest(
 fn mutate_rename_targets(
     db_path: &Path,
     command: String,
-    targets: &[(i64, String)],
+    targets: &[RenameTarget],
     opts: &MutationOptions<'_>,
     stderr: &mut dyn Write,
 ) -> Result<MutationReport, CliError> {
@@ -825,22 +894,23 @@ fn mutate_rename_targets(
         None,
         |conn| {
             let mut planned = Vec::new();
-            for (item_id, new_name) in targets {
-                let loc = resolve_item_location(conn, *item_id)?;
-                if loc.name == *new_name {
+            for target in targets {
+                let loc = resolve_item_location(conn, target.item_id)?;
+                if loc.name == target.new_name {
                     continue;
                 }
-                let dst_path = join_album_dir(&loc.root_path, &loc.album_rel).join(new_name);
+                let dst_path =
+                    join_album_dir(&loc.root_path, &loc.album_rel).join(&target.new_name);
                 let sidecars = discover_paired_sidecars(&loc.src_path, &dst_path)?;
                 planned.push(PlannedFsItem {
-                    item_id: *item_id,
+                    item_id: target.item_id,
                     album_root_id: loc.album_root_id,
                     before_album_id: loc.album_id,
                     before_album_rel: loc.album_rel.clone(),
                     after_album_id: Some(loc.album_id),
                     after_album_rel: loc.album_rel,
                     before_name: loc.name,
-                    after_name: new_name.clone(),
+                    after_name: target.new_name.clone(),
                     src_path: loc.src_path,
                     dst_path,
                     sidecars,
@@ -882,7 +952,13 @@ pub fn mutate_rename_single(
     }
     let new_name = validate_item_filename(new_name_raw)?;
     let command = format!("rename {item_id} {new_name}");
-    mutate_rename_targets(db_path, command, &[(item_id, new_name)], opts, stderr)
+    mutate_rename_targets(
+        db_path,
+        command,
+        &[RenameTarget { item_id, new_name }],
+        opts,
+        stderr,
+    )
 }
 
 pub fn mutate_rename_manifest(
@@ -892,24 +968,14 @@ pub fn mutate_rename_manifest(
     stdin: &mut dyn Read,
     stderr: &mut dyn Write,
 ) -> Result<MutationReport, CliError> {
-    let entries: Vec<RenameManifestEntry> = read_manifest_json(manifest_src, stdin, "rename")?;
-    let mut seen_ids = HashSet::new();
+    let entries: Vec<RenameManifestEntry> =
+        read_manifest_json(manifest_src, stdin, "rename", |e: &RenameManifestEntry| e.id)?;
     let mut targets = Vec::with_capacity(entries.len());
     for entry in entries {
-        if entry.id <= 0 {
-            return Err(CliError::Usage(format!(
-                "Invalid item ID {} in rename manifest (must be positive)",
-                entry.id
-            )));
-        }
-        if !seen_ids.insert(entry.id) {
-            return Err(CliError::Usage(format!(
-                "Duplicate item ID {} in rename manifest",
-                entry.id
-            )));
-        }
-        let name = validate_item_filename(&entry.name)?;
-        targets.push((entry.id, name));
+        targets.push(RenameTarget {
+            item_id: entry.id,
+            new_name: validate_item_filename(&entry.name)?,
+        });
     }
     let command = format!("rename --manifest {manifest_src}");
     mutate_rename_targets(db_path, command, &targets, opts, stderr)
@@ -924,42 +990,49 @@ pub(crate) fn plan_undo_fs_ops(
         match op {
             JournalOp::MoveItem {
                 item_id,
+                before_album,
                 after_album,
                 after_album_id,
                 name,
-                src_path,
-                dst_path,
                 sidecars,
                 ..
             } => {
                 let loc = resolve_item_location(conn, *item_id)?;
-                let target_album_id = match after_album_id {
-                    Some(id) => {
-                        let exists: Option<i64> = conn
-                            .query_row("SELECT id FROM Albums WHERE id = ?1", [id], |r| r.get(0))
-                            .optional()?;
-                        exists.or(
-                            conn.query_row(
-                                "SELECT id FROM Albums WHERE albumRoot = ?1 AND relativePath = ?2",
-                                params![loc.album_root_id, after_album],
-                                |r| r.get(0),
-                            )
-                            .optional()?,
-                        )
-                    }
-                    None => conn
-                        .query_row(
-                            "SELECT id FROM Albums WHERE albumRoot = ?1 AND relativePath = ?2",
-                            params![loc.album_root_id, after_album],
-                            |r| r.get(0),
-                        )
-                        .optional()?,
+                if loc.album_rel != *before_album || loc.name != *name {
+                    return Err(CliError::Usage(format!(
+                        "Cannot undo: Item #{item_id} is currently at '{}/{}', expected '{}/{}'; undo later transactions first",
+                        loc.album_rel.trim_end_matches('/'),
+                        loc.name,
+                        before_album.trim_end_matches('/'),
+                        name,
+                    )));
                 }
+                let target_album_id = resolve_existing_album_id(
+                    conn,
+                    loc.album_root_id,
+                    *after_album_id,
+                    after_album,
+                )?
                 .ok_or_else(|| {
                     CliError::NotFound(format!(
                         "Cannot undo: destination Album '{after_album}' no longer exists in Catalog"
                     ))
                 })?;
+
+                let dst_path = join_album_dir(&loc.root_path, after_album).join(name);
+                let src_dir = loc.src_path.parent().unwrap_or(&loc.root_path);
+                let dst_dir = dst_path.parent().unwrap_or(&loc.root_path);
+                let remapped_sidecars: Vec<SidecarMove> = sidecars
+                    .iter()
+                    .filter_map(|s| {
+                        let sc_src_name = Path::new(&s.src_path).file_name()?;
+                        let sc_dst_name = Path::new(&s.dst_path).file_name()?;
+                        Some(SidecarMove {
+                            src_path: src_dir.join(sc_src_name).display().to_string(),
+                            dst_path: dst_dir.join(sc_dst_name).display().to_string(),
+                        })
+                    })
+                    .collect();
 
                 planned.push(PlannedFsItem {
                     item_id: *item_id,
@@ -970,30 +1043,51 @@ pub(crate) fn plan_undo_fs_ops(
                     after_album_rel: after_album.clone(),
                     before_name: loc.name,
                     after_name: name.clone(),
-                    src_path: PathBuf::from(src_path),
-                    dst_path: PathBuf::from(dst_path),
-                    sidecars: sidecars.clone(),
+                    src_path: loc.src_path,
+                    dst_path,
+                    sidecars: remapped_sidecars,
                 });
             }
             JournalOp::RenameItem {
                 item_id,
                 album_id,
                 album,
+                before_name,
                 after_name,
-                src_path,
-                dst_path,
                 sidecars,
                 ..
             } => {
                 let loc = resolve_item_location(conn, *item_id)?;
-                let target_album_id = conn
-                    .query_row("SELECT id FROM Albums WHERE id = ?1", [album_id], |r| r.get(0))
-                    .optional()?
-                    .ok_or_else(|| {
-                        CliError::NotFound(format!(
-                            "Cannot undo: Album '{album}' (#{album_id}) no longer exists in Catalog"
-                        ))
-                    })?;
+                if loc.album_rel != *album || loc.name != *before_name {
+                    return Err(CliError::Usage(format!(
+                        "Cannot undo: Item #{item_id} is currently at '{}/{}', expected '{}/{}'; undo later transactions first",
+                        loc.album_rel.trim_end_matches('/'),
+                        loc.name,
+                        album.trim_end_matches('/'),
+                        before_name,
+                    )));
+                }
+                let target_album_id =
+                    resolve_existing_album_id(conn, loc.album_root_id, Some(*album_id), album)?
+                        .ok_or_else(|| {
+                            CliError::NotFound(format!(
+                                "Cannot undo: Album '{album}' (#{album_id}) no longer exists in Catalog"
+                            ))
+                        })?;
+
+                let album_dir = join_album_dir(&loc.root_path, album);
+                let dst_path = album_dir.join(after_name);
+                let remapped_sidecars: Vec<SidecarMove> = sidecars
+                    .iter()
+                    .filter_map(|s| {
+                        let sc_src_name = Path::new(&s.src_path).file_name()?;
+                        let sc_dst_name = Path::new(&s.dst_path).file_name()?;
+                        Some(SidecarMove {
+                            src_path: album_dir.join(sc_src_name).display().to_string(),
+                            dst_path: album_dir.join(sc_dst_name).display().to_string(),
+                        })
+                    })
+                    .collect();
 
                 planned.push(PlannedFsItem {
                     item_id: *item_id,
@@ -1004,9 +1098,9 @@ pub(crate) fn plan_undo_fs_ops(
                     after_album_rel: album.clone(),
                     before_name: loc.name,
                     after_name: after_name.clone(),
-                    src_path: PathBuf::from(src_path),
-                    dst_path: PathBuf::from(dst_path),
-                    sidecars: sidecars.clone(),
+                    src_path: loc.src_path,
+                    dst_path,
+                    sidecars: remapped_sidecars,
                 });
             }
             _ => {}
@@ -1025,56 +1119,44 @@ struct PendingDbImageUpdate {
 
 fn apply_image_updates_topologically(
     tx: &Transaction<'_>,
-    mut pending: Vec<PendingDbImageUpdate>,
+    pending: Vec<PendingDbImageUpdate>,
 ) -> Result<(), CliError> {
-    let mut occupied: HashSet<(i64, String)> = pending
-        .iter()
-        .map(|u| (u.cur_album, u.cur_name.clone()))
-        .collect();
     let mut tmp_counter = 0usize;
 
-    while !pending.is_empty() {
-        if let Some(pos) = pending
-            .iter()
-            .position(|u| !occupied.contains(&(u.dst_album, u.dst_name.clone())))
-        {
-            let u = pending.swap_remove(pos);
-            occupied.remove(&(u.cur_album, u.cur_name));
-            occupied.insert((u.dst_album, u.dst_name.clone()));
-            tx.execute(
-                "UPDATE Images SET album = ?1, name = ?2 WHERE id = ?3",
-                params![u.dst_album, u.dst_name, u.item_id],
-            )?;
-        } else {
-            // Break UNIQUE(album, name) cycle in SQLite with a temporary unique name.
+    run_acyclic_with_staging(
+        pending,
+        |u| (u.cur_album, u.cur_name.clone()),
+        |u| (u.dst_album, u.dst_name.clone()),
+        |first, occupied| {
             let stage_name = loop {
-                let candidate = format!("__digikam_cli_tmp_{}_{}", pending[0].item_id, tmp_counter);
+                let candidate = format!("__digikam_cli_tmp_{}_{}", first.item_id, tmp_counter);
                 tmp_counter += 1;
                 let exists: Option<i64> = tx
                     .query_row(
                         "SELECT id FROM Images WHERE album = ?1 AND name = ?2",
-                        params![pending[0].cur_album, candidate],
+                        params![first.cur_album, candidate],
                         |r| r.get(0),
                     )
                     .optional()?;
-                if exists.is_none() && !occupied.contains(&(pending[0].cur_album, candidate.clone()))
-                {
+                if exists.is_none() && !occupied.contains(&(first.cur_album, candidate.clone())) {
                     break candidate;
                 }
             };
-            let cur_album = pending[0].cur_album;
-            let old_name = pending[0].cur_name.clone();
-            let item_id = pending[0].item_id;
-            occupied.remove(&(cur_album, old_name));
-            occupied.insert((cur_album, stage_name.clone()));
             tx.execute(
                 "UPDATE Images SET name = ?1 WHERE id = ?2",
-                params![stage_name, item_id],
+                params![stage_name, first.item_id],
             )?;
-            pending[0].cur_name = stage_name;
-        }
-    }
-    Ok(())
+            first.cur_name = stage_name.clone();
+            Ok(((first.cur_album, stage_name), None))
+        },
+        |u| {
+            tx.execute(
+                "UPDATE Images SET album = ?1, name = ?2 WHERE id = ?3",
+                params![u.dst_album, u.dst_name, u.item_id],
+            )?;
+            Ok(())
+        },
+    )
 }
 
 pub(crate) fn apply_fs_journal_ops_in_tx(
@@ -1103,16 +1185,13 @@ pub(crate) fn apply_fs_journal_ops_in_tx(
                     [item_id],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )?;
-                let resolved_album_id = match after_album_id {
-                    Some(id) => {
-                        let exists: Option<i64> = tx
-                            .query_row("SELECT id FROM Albums WHERE id = ?1", [id], |r| r.get(0))
-                            .optional()?;
-                        match exists {
-                            Some(eid) => eid,
-                            None => ensure_album_path_in_tx(tx, album_root_id, after_album)?,
-                        }
-                    }
+                let resolved_album_id = match resolve_existing_album_id(
+                    tx,
+                    album_root_id,
+                    *after_album_id,
+                    after_album,
+                )? {
+                    Some(eid) => eid,
                     None => ensure_album_path_in_tx(tx, album_root_id, after_album)?,
                 };
                 db_updates.push(PendingDbImageUpdate {
@@ -1176,4 +1255,49 @@ pub(crate) fn apply_fs_journal_ops_in_tx(
 
     apply_image_updates_topologically(tx, db_updates)?;
     Ok(committed)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn execute_disk_plan_rolls_back_completed_renames_and_created_dirs_on_os_error() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let src1 = tmp.path().join("dir1/one.png");
+        let ro_dir = tmp.path().join("dir2");
+        let src2 = ro_dir.join("two.png");
+        fs::create_dir_all(src1.parent().unwrap()).unwrap();
+        fs::create_dir_all(&ro_dir).unwrap();
+        fs::write(&src1, b"first").unwrap();
+        fs::write(&src2, b"second").unwrap();
+
+        let new_dir = tmp.path().join("Trash");
+        let dst1 = new_dir.join("one.png");
+        let dst2 = new_dir.join("two.png");
+
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let plan = DiskPlan {
+            dirs_to_create: vec![new_dir.clone()],
+            renames: vec![
+                DiskRenameStep {
+                    src: src1.clone(),
+                    dst: dst1.clone(),
+                },
+                DiskRenameStep {
+                    src: src2.clone(),
+                    dst: dst2,
+                },
+            ],
+        };
+        let err = execute_disk_plan(&plan).err().expect("expected EACCES mid-batch");
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(err.to_string().contains("Failed to move"));
+
+        assert!(src1.is_file(), "one.png must be rolled back");
+        assert!(src2.is_file());
+        assert!(!dst1.exists());
+        assert!(!new_dir.exists(), "newly created Trash dir must be removed");
+    }
 }

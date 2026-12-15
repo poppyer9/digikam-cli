@@ -540,8 +540,8 @@ fn mid_batch_os_and_sqlite_failures_trigger_compensating_disk_rollback() {
         .as_i64()
         .unwrap();
 
-    // 1. Mid-batch OS failure: make dir2 read-only (0o555) so moving one.png succeeds,
-    //    then moving two.png fails with EACCES -> must roll back one.png + one.png.xmp AND remove created Trash/
+    // 1. Pre-flight catches read-only source directory (0o555) and destination directory
+    //    before touching any file on disk (even for writable item1 in dir1/)
     let dir2 = root.join("dir2");
     std::fs::set_permissions(&dir2, std::fs::Permissions::from_mode(0o555)).unwrap();
 
@@ -557,26 +557,29 @@ fn mid_batch_os_and_sqlite_failures_trigger_compensating_disk_rollback() {
         &id2.to_string(),
     ]);
     std::fs::set_permissions(&dir2, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert_ne!(code, 0, "move should fail when dir2 is read-only");
+    assert_ne!(code, 0, "pre-flight must reject read-only source dir");
 
-    assert!(
-        root.join("dir1/one.png").is_file(),
-        "one.png must be rolled back to dir1/"
-    );
-    assert!(
-        root.join("dir1/one.png.xmp").is_file(),
-        "one.png.xmp must be rolled back to dir1/"
-    );
+    assert!(root.join("dir1/one.png").is_file(), "one.png must stay untouched");
+    assert!(root.join("dir1/one.png.xmp").is_file());
     assert!(root.join("dir2/two.png").is_file());
-    assert!(
-        !root.join("Trash").exists(),
-        "newly created Trash dir must be removed on rollback"
-    );
+    assert!(!root.join("Trash").exists());
+
+    // Read-only destination directory also rejected at pre-flight
+    let ro_dest = root.join("ro_dest");
+    std::fs::create_dir_all(&ro_dest).unwrap();
+    let (code, _out, stderr) = run_cli(&["--db", db_str, "scan", root.to_str().unwrap()]);
+    assert_eq!(code, 0, "rescan failed: {stderr}");
+    std::fs::set_permissions(&ro_dest, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let (code, _out, _err) =
+        run_cli(&["--db", db_str, "move", "--to", "/ro_dest", &id1.to_string()]);
+    std::fs::set_permissions(&ro_dest, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_ne!(code, 0, "pre-flight must reject read-only dest dir");
+    assert!(root.join("dir1/one.png").is_file());
 
     let (code, hout, stderr) = run_cli(&["--db", db_str, "--json", "history"]);
     assert_eq!(code, 0, "history failed: {stderr}");
     let hist: Vec<Value> = serde_json::from_str(&hout).unwrap();
-    assert!(hist.is_empty(), "aborted batch must not record journal entry");
+    assert!(hist.is_empty(), "aborted batches must not record journal entries");
 
     // 2. SQLite BEGIN IMMEDIATE failure after disk moves: chmod 0o444 on digikam4.db
     //    so disk moves to /NewDest succeed, then SQLite commit fails -> must roll back disk!
@@ -610,5 +613,56 @@ fn mid_batch_os_and_sqlite_failures_trigger_compensating_disk_rollback() {
         )
         .unwrap();
     assert_eq!(a1, "/dir1");
+}
+
+#[test]
+fn out_of_order_undo_is_blocked_when_item_moved_in_later_transaction() {
+    let (_tmp, db, root, ids) = setup_library();
+    let db_str = db.to_str().unwrap();
+    let id1 = ids[0].to_string();
+    let id2 = ids[1].to_string();
+
+    // tx1: move a.png (id1) -> /archive/a.png
+    let (code, stdout, stderr) =
+        run_cli(&["--db", db_str, "--json", "move", "--to", "/archive", &id1]);
+    assert_eq!(code, 0, "tx1 move failed: {stderr}");
+    let tx1_id = serde_json::from_str::<Value>(&stdout).unwrap()["tx_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // tx2: move a.png (id1) -> /Trash/a.png, and rename b.png (id2) -> /archive/a.png
+    let (code, _out, stderr) = run_cli(&[
+        "--db",
+        db_str,
+        "--json",
+        "move",
+        "--to",
+        "/Trash",
+        "--create-album",
+        &id1,
+    ]);
+    assert_eq!(code, 0, "tx2 move failed: {stderr}");
+    let (code, _out, stderr) = run_cli(&[
+        "--db",
+        db_str,
+        "--json",
+        "move",
+        "--to",
+        "/archive",
+        &id2,
+    ]);
+    assert_eq!(code, 0, "tx3 move id2 failed: {stderr}");
+    let (code, _out, stderr) =
+        run_cli(&["--db", db_str, "--json", "rename", &id2, "a.png"]);
+    assert_eq!(code, 0, "tx4 rename id2 -> a.png failed: {stderr}");
+
+    // Out-of-order `undo <tx1_id>` must refuse instead of moving id2's /archive/a.png!
+    let (code, _out, err) = run_cli(&["--db", db_str, "--json", "undo", &tx1_id]);
+    assert_eq!(code, 2, "expected usage block for out-of-order undo: {err}");
+    assert!(root.join("Trash/a.png").is_file());
+    assert!(std::fs::read(root.join("Trash/a.png")).unwrap().ends_with(b"item-a"));
+    assert!(root.join("archive/a.png").is_file());
+    assert!(std::fs::read(root.join("archive/a.png")).unwrap().ends_with(b"item-b"));
 }
 
