@@ -37,6 +37,38 @@ impl CliError {
             | CliError::Other(_) => exit_code::GENERAL_ERROR,
         }
     }
+
+    pub fn error_code(&self) -> &'static str {
+        match self {
+            CliError::Usage(_) => "USAGE_ERROR",
+            CliError::SchemaMismatch { .. } => "SCHEMA_MISMATCH",
+            CliError::AlreadyExists(_) => "ALREADY_EXISTS",
+            CliError::NotFound(_) => "NOT_FOUND",
+            CliError::IntegrityFailed(_) => "INTEGRITY_FAILED",
+            CliError::Io(_) => "IO_ERROR",
+            CliError::Sqlite(_) => "SQLITE_ERROR",
+            CliError::Other(_) => "INTERNAL_ERROR",
+        }
+    }
+
+    pub fn hint(&self) -> Option<&'static str> {
+        match self {
+            CliError::SchemaMismatch { .. } => Some("Pass --force to override schema guard"),
+            CliError::Usage(msg) if msg.contains("DIGIKAM_DB") => {
+                Some("Pass --db <PATH> or set DIGIKAM_DB")
+            }
+            CliError::Usage(msg) if msg.contains("DIGIKAM_OUTPUT") => {
+                Some("Set DIGIKAM_OUTPUT to table, json, or ndjson")
+            }
+            CliError::NotFound(msg) if msg.contains("--create-album") => {
+                Some("Pass --create-album to create missing destination Albums")
+            }
+            CliError::AlreadyExists(msg) if msg.contains("--force") => {
+                Some("Pass --force to overwrite the existing target")
+            }
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for CliError {

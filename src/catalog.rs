@@ -103,6 +103,14 @@ impl PickLabelFilter {
         (Self::Accepted, "accepted", "Pick Label Accepted"),
     ];
 
+    fn cli_name(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|(v, _, _)| *v == self)
+            .map(|(_, key, _)| *key)
+            .unwrap_or("none")
+    }
+
     fn tag_name(self) -> &'static str {
         Self::ALL
             .iter()
@@ -140,6 +148,14 @@ impl ColorLabelFilter {
         (Self::White, "white", "Color Label White"),
     ];
 
+    fn cli_name(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|(v, _, _)| *v == self)
+            .map(|(_, key, _)| *key)
+            .unwrap_or("none")
+    }
+
     fn tag_name(self) -> &'static str {
         Self::ALL
             .iter()
@@ -147,6 +163,57 @@ impl ColorLabelFilter {
             .map(|(_, _, tag)| *tag)
             .unwrap_or("Color Label None")
     }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DuplicatesOptions {
+    pub album: Option<String>,
+    pub include_obsolete: bool,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DuplicateItem {
+    pub id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub album_root_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub album_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub album: Option<String>,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub full_path: Option<String>,
+    pub status: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rating: Option<i64>,
+    pub pick: String,
+    pub color: String,
+    pub tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub creation_date: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DuplicateGroup {
+    pub unique_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_size: Option<i64>,
+    pub count: usize,
+    pub reclaimable_bytes: i64,
+    pub items: Vec<DuplicateItem>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DuplicatesReport {
+    pub db_path: String,
+    pub group_count: usize,
+    pub item_count: usize,
+    pub reclaimable_bytes: i64,
+    pub groups: Vec<DuplicateGroup>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -168,30 +235,111 @@ pub struct QueryOptions {
     pub offset: Option<usize>,
 }
 
+pub const QUERY_ITEM_FIELDS: &[&str] = &[
+    "id",
+    "album_root_id",
+    "root_label",
+    "album_id",
+    "album",
+    "name",
+    "full_path",
+    "status",
+    "category",
+    "rating",
+    "pick",
+    "color",
+    "tags",
+    "creation_date",
+    "width",
+    "height",
+    "format",
+    "make",
+    "model",
+    "unique_hash",
+    "file_size",
+    "has_gps",
+    "latitude",
+    "longitude",
+];
+
+pub fn validate_query_fields(fields: &[String]) -> Result<Vec<String>, CliError> {
+    if fields.is_empty() {
+        return Err(CliError::Usage(format!(
+            "--fields cannot be empty (valid fields: {})",
+            QUERY_ITEM_FIELDS.join(", ")
+        )));
+    }
+    let mut out = Vec::with_capacity(fields.len());
+    for raw in fields {
+        let f = raw.trim();
+        if !QUERY_ITEM_FIELDS.contains(&f) {
+            return Err(CliError::Usage(format!(
+                "Unknown --fields entry '{f}' (valid fields: {})",
+                QUERY_ITEM_FIELDS.join(", ")
+            )));
+        }
+        if !out.iter().any(|existing: &String| existing == f) {
+            out.push(f.to_string());
+        }
+    }
+    Ok(out)
+}
+
+pub fn project_query_item(item: &QueryItem, fields: &[String]) -> Result<serde_json::Value, CliError> {
+    let full = serde_json::to_value(item).map_err(|e| CliError::Other(e.to_string()))?;
+    let Some(obj) = full.as_object() else {
+        return Ok(full);
+    };
+    let mut projected = serde_json::Map::with_capacity(fields.len());
+    for field in fields {
+        if let Some(val) = obj.get(field) {
+            projected.insert(field.clone(), val.clone());
+        }
+    }
+    Ok(serde_json::Value::Object(projected))
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct QueryItem {
     pub id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub album_root_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub album_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub album: Option<String>,
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub full_path: Option<String>,
     pub status: i64,
     pub category: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub rating: Option<i64>,
     pub pick: String,
     pub color: String,
     pub tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub creation_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub width: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub height: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub make: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub unique_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub file_size: Option<i64>,
     pub has_gps: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub latitude: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub longitude: Option<f64>,
 }
 
@@ -219,6 +367,11 @@ fn join_item_path(
     } else {
         Some(format!("{album_dir}/{name}"))
     }
+}
+
+pub fn count_collection_roots(db_path: &Path, stderr: &mut dyn Write) -> Result<i64, CliError> {
+    let (conn, _) = open_for_read(db_path, stderr)?;
+    query_count(&conn, "SELECT COUNT(*) FROM AlbumRoots")
 }
 
 pub fn list_albums(db_path: &Path, stderr: &mut dyn Write) -> Result<AlbumsReport, CliError> {
@@ -770,15 +923,18 @@ fn internal_label_maps(
     (pick_by_id, color_by_id)
 }
 
-pub fn stream_query_items<F>(
-    db_path: &Path,
+struct BuiltQueryParts {
+    cte_sql: String,
+    dup_join_sql: &'static str,
+    where_sql: String,
+    bind_params: Vec<SqlValue>,
+}
+
+fn build_query_parts(
+    conn: &Connection,
     opts: &QueryOptions,
-    stderr: &mut dyn Write,
-    mut on_item: F,
-) -> Result<(), CliError>
-where
-    F: FnMut(QueryItem) -> Result<(), CliError>,
-{
+    internal_ids: &HashSet<i64>,
+) -> Result<Option<BuiltQueryParts>, CliError> {
     let rating_filter = opts
         .rating
         .as_deref()
@@ -810,11 +966,6 @@ where
         None => None,
     };
 
-    let (conn, _) = open_for_read(db_path, stderr)?;
-    let nodes = load_tag_nodes(&conn)?;
-    let path_map = build_tag_paths(&nodes);
-    let internal_ids = load_internal_tag_ids(&conn, &nodes, &path_map)?;
-
     let mut clauses: Vec<String> = Vec::new();
     let mut bind_params: Vec<SqlValue> = Vec::new();
 
@@ -833,8 +984,8 @@ where
     }
 
     if let Some(tag_path) = &opts.tag {
-        let Some(tag_id) = resolve_tag_id_by_path(&conn, tag_path)? else {
-            return Ok(());
+        let Some(tag_id) = resolve_tag_id_by_path(conn, tag_path)? else {
+            return Ok(None);
         };
         clauses.push(
             "EXISTS (SELECT 1 FROM ImageTags it WHERE it.imageid = i.id AND (it.tagid = ? OR it.tagid IN (SELECT tt.id FROM TagsTree tt WHERE tt.pid = ?)))".to_string(),
@@ -882,7 +1033,7 @@ where
     }
 
     if let Some(pick) = opts.pick {
-        let pick_ids = find_internal_tag_ids_by_names(&conn, PICK_LABEL_TAGS)?;
+        let pick_ids = find_internal_tag_ids_by_names(conn, PICK_LABEL_TAGS)?;
         if !push_internal_label_clause(
             &mut clauses,
             &mut bind_params,
@@ -891,12 +1042,12 @@ where
             pick.tag_name(),
             pick == PickLabelFilter::None,
         ) {
-            return Ok(());
+            return Ok(None);
         }
     }
 
     if let Some(color) = opts.color {
-        let color_ids = find_internal_tag_ids_by_names(&conn, COLOR_LABEL_TAGS)?;
+        let color_ids = find_internal_tag_ids_by_names(conn, COLOR_LABEL_TAGS)?;
         if !push_internal_label_clause(
             &mut clauses,
             &mut bind_params,
@@ -905,7 +1056,7 @@ where
             color.tag_name(),
             color == ColorLabelFilter::None,
         ) {
-            return Ok(());
+            return Ok(None);
         }
     }
 
@@ -955,7 +1106,7 @@ where
     };
 
     if opts.untagged {
-        let tag_exclusion = non_internal_tag_filter_sql(&internal_ids, "it.tagid");
+        let tag_exclusion = non_internal_tag_filter_sql(internal_ids, "it.tagid");
         clauses.push(format!(
             "NOT EXISTS (SELECT 1 FROM ImageTags it WHERE it.imageid = i.id{tag_exclusion})"
         ));
@@ -965,6 +1116,63 @@ where
         String::new()
     } else {
         format!("WHERE {}", clauses.join(" AND "))
+    };
+
+    Ok(Some(BuiltQueryParts {
+        cte_sql,
+        dup_join_sql,
+        where_sql,
+        bind_params,
+    }))
+}
+
+pub fn count_query_items(
+    db_path: &Path,
+    opts: &QueryOptions,
+    stderr: &mut dyn Write,
+) -> Result<i64, CliError> {
+    let (conn, _) = open_for_read(db_path, stderr)?;
+    let nodes = load_tag_nodes(&conn)?;
+    let path_map = build_tag_paths(&nodes);
+    let internal_ids = load_internal_tag_ids(&conn, &nodes, &path_map)?;
+
+    let Some(parts) = build_query_parts(&conn, opts, &internal_ids)? else {
+        return Ok(0);
+    };
+
+    let sql = format!(
+        "{}SELECT COUNT(*)
+         FROM Images i
+         {}
+         LEFT JOIN Albums a ON a.id = i.album
+         LEFT JOIN AlbumRoots ar ON ar.id = a.albumRoot
+         LEFT JOIN ImageInformation ii ON ii.imageid = i.id
+         LEFT JOIN ImageMetadata im ON im.imageid = i.id
+         LEFT JOIN ImagePositions ip ON ip.imageid = i.id
+         {}",
+        parts.cte_sql, parts.dup_join_sql, parts.where_sql
+    );
+
+    let count: i64 = conn.query_row(&sql, params_from_iter(parts.bind_params), |r| r.get(0))?;
+    Ok(count)
+}
+
+pub fn stream_query_items<F>(
+    db_path: &Path,
+    opts: &QueryOptions,
+    stderr: &mut dyn Write,
+    mut on_item: F,
+) -> Result<(), CliError>
+where
+    F: FnMut(QueryItem) -> Result<(), CliError>,
+{
+    let (conn, _) = open_for_read(db_path, stderr)?;
+    let nodes = load_tag_nodes(&conn)?;
+    let path_map = build_tag_paths(&nodes);
+    let internal_ids = load_internal_tag_ids(&conn, &nodes, &path_map)?;
+
+    let Some(parts) = build_query_parts(&conn, opts, &internal_ids)? else {
+        return Ok(());
     };
 
     let order_sql = if opts.duplicates {
@@ -981,9 +1189,10 @@ where
     };
 
     let sql = format!(
-        "{cte_sql}SELECT
+        "{}SELECT
             i.id,
             a.albumRoot,
+            ar.label,
             a.id,
             a.relativePath,
             i.name,
@@ -1003,59 +1212,62 @@ where
             ip.latitudeNumber,
             ip.longitudeNumber
          FROM Images i
-         {dup_join_sql}
+         {}
          LEFT JOIN Albums a ON a.id = i.album
          LEFT JOIN AlbumRoots ar ON ar.id = a.albumRoot
          LEFT JOIN ImageInformation ii ON ii.imageid = i.id
          LEFT JOIN ImageMetadata im ON im.imageid = i.id
          LEFT JOIN ImagePositions ip ON ip.imageid = i.id
-         {where_sql}
+         {}
          {order_sql}
-         {limit_sql}"
+         {limit_sql}",
+        parts.cte_sql, parts.dup_join_sql, parts.where_sql
     );
 
     let (pick_by_id, color_by_id) = internal_label_maps(&nodes, &internal_ids);
     let mut stmt = conn.prepare(&sql)?;
     let mut tag_lookup = conn.prepare("SELECT tagid FROM ImageTags WHERE imageid = ?1")?;
 
-    let rows = stmt.query_map(params_from_iter(bind_params), |row| {
+    let rows = stmt.query_map(params_from_iter(parts.bind_params), |row| {
         let id: i64 = row.get(0)?;
         let album_root_id: Option<i64> = row.get(1)?;
-        let album_id: Option<i64> = row.get(2)?;
-        let album: Option<String> = row.get(3)?;
-        let name: String = row.get(4)?;
-        let identifier: Option<String> = row.get(5)?;
-        let specific_path: Option<String> = row.get(6)?;
+        let root_label: Option<String> = row.get(2)?;
+        let album_id: Option<i64> = row.get(3)?;
+        let album: Option<String> = row.get(4)?;
+        let name: String = row.get(5)?;
+        let identifier: Option<String> = row.get(6)?;
+        let specific_path: Option<String> = row.get(7)?;
         let resolved_root =
             resolve_album_root_path(identifier.as_deref(), specific_path.as_deref());
         let full_path = join_item_path(resolved_root.as_deref(), album.as_deref(), &name);
-        let raw_rating: Option<i64> = row.get(9)?;
+        let raw_rating: Option<i64> = row.get(10)?;
         let rating = raw_rating.filter(|&r| r >= 0);
-        let lat: Option<f64> = row.get(18)?;
-        let lon: Option<f64> = row.get(19)?;
+        let lat: Option<f64> = row.get(19)?;
+        let lon: Option<f64> = row.get(20)?;
         let has_gps = lat.is_some() && lon.is_some();
 
         Ok(QueryItem {
             id,
             album_root_id,
+            root_label,
             album_id,
             album,
             name,
             full_path,
-            status: row.get(7)?,
-            category: category_name(row.get(8)?),
+            status: row.get(8)?,
+            category: category_name(row.get(9)?),
             rating,
             pick: "none".to_string(),
             color: "none".to_string(),
             tags: Vec::new(),
-            creation_date: row.get(10)?,
-            width: row.get(11)?,
-            height: row.get(12)?,
-            format: row.get(13)?,
-            make: row.get(14)?,
-            model: row.get(15)?,
-            unique_hash: row.get(16)?,
-            file_size: row.get(17)?,
+            creation_date: row.get(11)?,
+            width: row.get(12)?,
+            height: row.get(13)?,
+            format: row.get(14)?,
+            make: row.get(15)?,
+            model: row.get(16)?,
+            unique_hash: row.get(17)?,
+            file_size: row.get(18)?,
             has_gps,
             latitude: lat,
             longitude: lon,
@@ -1064,25 +1276,262 @@ where
 
     for row in rows {
         let mut item = row?;
-        let tag_rows = tag_lookup.query_map([item.id], |r| r.get::<_, i64>(0))?;
-        for tr in tag_rows {
-            let tag_id = tr?;
-            if let Some(&pick) = pick_by_id.get(&tag_id) {
-                item.pick = pick.to_string();
-            } else if let Some(&color) = color_by_id.get(&tag_id) {
-                item.color = color.to_string();
-            } else if !internal_ids.contains(&tag_id) {
-                if let Some(path) = path_map.get(&tag_id) {
-                    item.tags.push(path.clone());
-                }
-            }
-        }
-        item.tags.sort();
-        item.tags.dedup();
+        populate_item_tags_and_labels(
+            &mut tag_lookup,
+            item.id,
+            &pick_by_id,
+            &color_by_id,
+            &internal_ids,
+            &path_map,
+            &mut item.pick,
+            &mut item.color,
+            &mut item.tags,
+        )?;
         on_item(item)?;
     }
 
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn populate_item_tags_and_labels(
+    tag_lookup: &mut rusqlite::Statement<'_>,
+    item_id: i64,
+    pick_by_id: &HashMap<i64, &'static str>,
+    color_by_id: &HashMap<i64, &'static str>,
+    internal_ids: &HashSet<i64>,
+    path_map: &HashMap<i64, String>,
+    pick_out: &mut String,
+    color_out: &mut String,
+    tags_out: &mut Vec<String>,
+) -> Result<(), CliError> {
+    let tag_rows = tag_lookup.query_map([item_id], |r| r.get::<_, i64>(0))?;
+    for tr in tag_rows {
+        let tag_id = tr?;
+        if let Some(&pick) = pick_by_id.get(&tag_id) {
+            *pick_out = pick.to_string();
+        } else if let Some(&color) = color_by_id.get(&tag_id) {
+            *color_out = color.to_string();
+        } else if !internal_ids.contains(&tag_id) {
+            if let Some(path) = path_map.get(&tag_id) {
+                tags_out.push(path.clone());
+            }
+        }
+    }
+    tags_out.sort();
+    tags_out.dedup();
+    Ok(())
+}
+
+pub fn stream_duplicate_groups<F>(
+    db_path: &Path,
+    opts: &DuplicatesOptions,
+    stderr: &mut dyn Write,
+    mut on_group: F,
+) -> Result<(), CliError>
+where
+    F: FnMut(DuplicateGroup) -> Result<(), CliError>,
+{
+    let (conn, _) = open_for_read(db_path, stderr)?;
+    let nodes = load_tag_nodes(&conn)?;
+    let path_map = build_tag_paths(&nodes);
+    let internal_ids = load_internal_tag_ids(&conn, &nodes, &path_map)?;
+    let (pick_by_id, color_by_id) = internal_label_maps(&nodes, &internal_ids);
+
+    let status_clause = if opts.include_obsolete {
+        ""
+    } else {
+        " AND i.status = 1"
+    };
+    let status_where = if opts.include_obsolete {
+        ""
+    } else {
+        " AND status = 1"
+    };
+
+    let mut bind_params: Vec<SqlValue> = Vec::new();
+    let album_having = if let Some(album_raw) = &opts.album {
+        let norm = normalize_album_prefix(album_raw);
+        if norm != "/" {
+            let escaped = escape_like_pattern(&norm);
+            bind_params.push(SqlValue::Text(norm));
+            bind_params.push(SqlValue::Text(format!("{escaped}/%")));
+            " AND EXISTS (
+                SELECT 1
+                FROM Images i2
+                LEFT JOIN Albums a2 ON a2.id = i2.album
+                WHERE i2.uniqueHash = Images.uniqueHash
+                  AND i2.fileSize IS Images.fileSize"
+                .to_string()
+                + if opts.include_obsolete {
+                    ""
+                } else {
+                    " AND i2.status = 1"
+                }
+                + " AND (a2.relativePath = ? OR a2.relativePath LIKE ? ESCAPE '\\')
+              )"
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+
+    let limit_sql = match (opts.limit, opts.offset) {
+        (Some(l), Some(o)) => format!(" LIMIT {l} OFFSET {o}"),
+        (Some(l), None) => format!(" LIMIT {l}"),
+        (None, Some(o)) => format!(" LIMIT -1 OFFSET {o}"),
+        (None, None) => String::new(),
+    };
+
+    let sql = format!(
+        "WITH dup_keys AS (
+            SELECT uniqueHash, fileSize
+            FROM Images
+            WHERE uniqueHash IS NOT NULL AND uniqueHash != ''{status_where}{album_having}
+            GROUP BY uniqueHash, fileSize
+            HAVING COUNT(*) > 1
+            ORDER BY uniqueHash ASC, fileSize ASC
+            {limit_sql}
+         )
+         SELECT
+            i.uniqueHash,
+            i.fileSize,
+            i.id,
+            a.albumRoot,
+            ar.label,
+            a.id,
+            a.relativePath,
+            i.name,
+            ar.identifier,
+            ar.specificPath,
+            i.status,
+            ii.rating,
+            ii.creationDate
+         FROM dup_keys dk
+         INNER JOIN Images i ON i.uniqueHash = dk.uniqueHash AND i.fileSize IS dk.fileSize
+         LEFT JOIN Albums a ON a.id = i.album
+         LEFT JOIN AlbumRoots ar ON ar.id = a.albumRoot
+         LEFT JOIN ImageInformation ii ON ii.imageid = i.id
+         WHERE 1 = 1{status_clause}
+         ORDER BY i.uniqueHash ASC, i.fileSize ASC, i.id ASC"
+    );
+
+    let mut stmt = conn.prepare(&sql)?;
+    let mut tag_lookup = conn.prepare("SELECT tagid FROM ImageTags WHERE imageid = ?1")?;
+
+    let rows = stmt.query_map(params_from_iter(bind_params), |row| {
+        let unique_hash: String = row.get(0)?;
+        let file_size: Option<i64> = row.get(1)?;
+        let id: i64 = row.get(2)?;
+        let album_root_id: Option<i64> = row.get(3)?;
+        let root_label: Option<String> = row.get(4)?;
+        let album_id: Option<i64> = row.get(5)?;
+        let album: Option<String> = row.get(6)?;
+        let name: String = row.get(7)?;
+        let identifier: Option<String> = row.get(8)?;
+        let specific_path: Option<String> = row.get(9)?;
+        let resolved_root =
+            resolve_album_root_path(identifier.as_deref(), specific_path.as_deref());
+        let full_path = join_item_path(resolved_root.as_deref(), album.as_deref(), &name);
+        let raw_rating: Option<i64> = row.get(11)?;
+        let rating = raw_rating.filter(|&r| r >= 0);
+
+        Ok((
+            unique_hash,
+            file_size,
+            DuplicateItem {
+                id,
+                album_root_id,
+                root_label,
+                album_id,
+                album,
+                name,
+                full_path,
+                status: row.get(10)?,
+                rating,
+                pick: "none".to_string(),
+                color: "none".to_string(),
+                tags: Vec::new(),
+                creation_date: row.get(12)?,
+            },
+        ))
+    })?;
+
+    let mut current_key: Option<(String, Option<i64>)> = None;
+    let mut current_items: Vec<DuplicateItem> = Vec::new();
+
+    let flush_group = |key: (String, Option<i64>),
+                       items: Vec<DuplicateItem>,
+                       cb: &mut F|
+     -> Result<(), CliError> {
+        let count = items.len();
+        let reclaimable_bytes = key
+            .1
+            .unwrap_or(0)
+            .max(0)
+            .saturating_mul(count.saturating_sub(1) as i64);
+        cb(DuplicateGroup {
+            unique_hash: key.0,
+            file_size: key.1,
+            count,
+            reclaimable_bytes,
+            items,
+        })
+    };
+
+    for row in rows {
+        let (unique_hash, file_size, mut item) = row?;
+        populate_item_tags_and_labels(
+            &mut tag_lookup,
+            item.id,
+            &pick_by_id,
+            &color_by_id,
+            &internal_ids,
+            &path_map,
+            &mut item.pick,
+            &mut item.color,
+            &mut item.tags,
+        )?;
+        let key = (unique_hash, file_size);
+        if current_key.as_ref() != Some(&key) {
+            if let Some(prev_key) = current_key.take() {
+                let items = std::mem::take(&mut current_items);
+                flush_group(prev_key, items, &mut on_group)?;
+            }
+            current_key = Some(key);
+        }
+        current_items.push(item);
+    }
+
+    if let Some(prev_key) = current_key {
+        flush_group(prev_key, current_items, &mut on_group)?;
+    }
+
+    Ok(())
+}
+
+pub fn list_duplicates(
+    db_path: &Path,
+    opts: &DuplicatesOptions,
+    stderr: &mut dyn Write,
+) -> Result<DuplicatesReport, CliError> {
+    let mut groups = Vec::new();
+    let mut item_count = 0usize;
+    let mut reclaimable_bytes = 0i64;
+    stream_duplicate_groups(db_path, opts, stderr, |group| {
+        item_count += group.count;
+        reclaimable_bytes = reclaimable_bytes.saturating_add(group.reclaimable_bytes);
+        groups.push(group);
+        Ok(())
+    })?;
+    Ok(DuplicatesReport {
+        db_path: db_path.display().to_string(),
+        group_count: groups.len(),
+        item_count,
+        reclaimable_bytes,
+        groups,
+    })
 }
 
 pub fn query_items(
@@ -1242,10 +1691,10 @@ pub fn mutate_label(
 
     let mut parts = vec!["label".to_string()];
     if let Some(p) = pick {
-        parts.push(format!("--pick {}", p.tag_name()));
+        parts.push(format!("--pick {}", p.cli_name()));
     }
     if let Some(c) = color {
-        parts.push(format!("--color {}", c.tag_name()));
+        parts.push(format!("--color {}", c.cli_name()));
     }
     let command = parts.join(" ");
 

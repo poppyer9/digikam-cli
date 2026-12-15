@@ -228,45 +228,64 @@ impl From<CliRelocateType> for crate::relocate::RelocateType {
 #[command(
     name = "digikam-cli",
     version,
-    about = "Headless Rust CLI for digiKam's Core Database (digikam4.db, schema v17)"
+    about = "Headless Rust CLI for digiKam's Core Database (digikam4.db, schema v17)",
+    after_help = "Environment:\n  DIGIKAM_DB      Default path to digikam4.db (overridden by --db)\n  DIGIKAM_OUTPUT  Default output format: table, json, or ndjson (overridden by --json/--ndjson)"
 )]
 pub struct Cli {
     /// Path to digiKam Core Database (digikam4.db)
-    #[arg(long, global = true, env = "DIGIKAM_DB", value_name = "PATH")]
+    #[arg(long, global = true, env = "DIGIKAM_DB", value_name = "PATH", help_heading = "Global Options")]
     pub db: Option<PathBuf>,
 
     /// Path to external Operation Journal (defaults to <db>.oplog.jsonl)
-    #[arg(long, global = true, value_name = "PATH")]
+    #[arg(long, global = true, value_name = "PATH", help_heading = "Global Options")]
     pub oplog: Option<PathBuf>,
 
     /// Emit structured JSON output
-    #[arg(long, global = true, conflicts_with = "ndjson")]
+    #[arg(long, global = true, conflicts_with = "ndjson", help_heading = "Global Options")]
     pub json: bool,
 
     /// Emit newline-delimited JSON output
-    #[arg(long, global = true, conflicts_with = "json")]
+    #[arg(long, global = true, conflicts_with = "json", help_heading = "Global Options")]
     pub ndjson: bool,
 
     /// Suppress non-error stdout output
-    #[arg(short, long, global = true)]
+    #[arg(short, long, global = true, help_heading = "Global Options")]
     pub quiet: bool,
 
     /// Override safety guards (overwrite existing target or force non-v17 writes)
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Global Options")]
     pub force: bool,
 
     #[command(subcommand)]
     pub command: Command,
 }
 
+pub fn env_output_format() -> Result<Option<OutputFormat>, CliError> {
+    let Ok(raw) = std::env::var("DIGIKAM_OUTPUT") else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "table" => Ok(Some(OutputFormat::Table)),
+        "json" => Ok(Some(OutputFormat::Json)),
+        "ndjson" => Ok(Some(OutputFormat::Ndjson)),
+        _ => Err(CliError::Usage(format!(
+            "Invalid DIGIKAM_OUTPUT='{raw}' (expected 'table', 'json', or 'ndjson')"
+        ))),
+    }
+}
+
 impl Cli {
-    pub fn output_format(&self) -> OutputFormat {
+    pub fn output_format(&self) -> Result<OutputFormat, CliError> {
         if self.json {
-            OutputFormat::Json
+            Ok(OutputFormat::Json)
         } else if self.ndjson {
-            OutputFormat::Ndjson
+            Ok(OutputFormat::Ndjson)
         } else {
-            OutputFormat::Table
+            Ok(env_output_format()?.unwrap_or(OutputFormat::Table))
         }
     }
 }
@@ -360,7 +379,26 @@ pub enum Command {
     },
     /// Show Catalog summary counts by category, albums, tags, ratings, and duplicates
     Stats,
+    /// List exact duplicate Items grouped by Content Fingerprint (uniqueHash + fileSize)
+    Duplicates {
+        /// Filter to duplicate groups with at least one Item under this Album path prefix
+        #[arg(long, value_name = "PATH_PREFIX")]
+        album: Option<String>,
+
+        /// Include non-visible Items (e.g. status = 3 obsolete/trashed)
+        #[arg(long)]
+        include_obsolete: bool,
+
+        /// Maximum number of duplicate groups to return
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+
+        /// Number of duplicate groups to skip
+        #[arg(long, value_name = "N")]
+        offset: Option<usize>,
+    },
     /// Query and filter Catalog Items
+    #[command(after_help = "Examples:\n  digikam-cli query --album /2026/inbox --untagged --count\n  digikam-cli query --tag Places/Japan --fields id,full_path,rating --json\n  digikam-cli query --album /2026/inbox --untagged --ndjson | digikam-cli tag add Inbox/NeedsReview --ids-from-stdin --dry-run")]
     Query {
         /// Filter by Album path prefix (e.g. /2026 or /2026/tokyo)
         #[arg(long, value_name = "PATH_PREFIX")]
@@ -415,12 +453,24 @@ pub enum Command {
         include_obsolete: bool,
 
         /// Maximum number of Items to return
-        #[arg(long, value_name = "N")]
+        #[arg(long, value_name = "N", conflicts_with = "count")]
         limit: Option<usize>,
 
         /// Number of matching Items to skip
-        #[arg(long, value_name = "N")]
+        #[arg(long, value_name = "N", conflicts_with = "count")]
         offset: Option<usize>,
+
+        /// Return only the count of matching Items (fast, avoids emitting rows)
+        #[arg(long, conflicts_with_all = ["ids_only", "fields", "limit", "offset"])]
+        count: bool,
+
+        /// Return only matching Item IDs (one per line in table/ndjson, JSON array in --json)
+        #[arg(long, conflicts_with_all = ["count", "fields"])]
+        ids_only: bool,
+
+        /// Comma-separated subset of Item fields to include (e.g. id,full_path,rating,tags)
+        #[arg(long, value_name = "FIELDS", value_delimiter = ',', conflicts_with_all = ["count", "ids_only"])]
+        fields: Option<Vec<String>>,
     },
     /// Create, rename, move, add, or remove hierarchical Tags
     Tag {
@@ -478,6 +528,7 @@ pub enum Command {
         mutation: MutationFlags,
     },
     /// Move one or more Items (and paired .xmp Sidecars) to another Album on disk and in Catalog
+    #[command(after_help = "Notes:\n  --to <ALBUM_PATH> resolves relative to each Item's own Collection Root (never moves across roots).\n\nExamples:\n  digikam-cli move --to /Trash --create-album --dry-run 101 102\n  digikam-cli query --album /2026/inbox --ids-only | digikam-cli move --to /2026/archive --create-album --ids-from-stdin --dry-run")]
     Move {
         /// Destination Album path (e.g. /2025/tokyo or /Trash)
         #[arg(long, value_name = "ALBUM_PATH", conflicts_with = "manifest")]
@@ -559,6 +610,7 @@ pub enum TagCommand {
         mutation: MutationFlags,
     },
     /// Attach a Tag to one or more Items (auto-creating missing Tags in the path)
+    #[command(after_help = "Examples:\n  digikam-cli tag add Places/Japan/Tokyo --dry-run 101 102\n  digikam-cli query --album /2026/inbox --untagged --ndjson | digikam-cli tag add Inbox/NeedsReview --ids-from-stdin --dry-run")]
     Add {
         /// Hierarchical Tag path (e.g. Places/Japan/Tokyo)
         #[arg(value_name = "TAG_PATH")]

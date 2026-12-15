@@ -25,8 +25,28 @@ use crate::output::{write_ndjson_iter, write_ndjson_line, write_output, OutputFo
 
 #[derive(Serialize)]
 struct JsonError {
+    code: &'static str,
     error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hint: Option<&'static str>,
     exit_code: i32,
+}
+
+fn write_json_error(
+    stderr: &mut dyn Write,
+    code: &'static str,
+    error: String,
+    hint: Option<&'static str>,
+    exit_code: i32,
+) {
+    let payload = JsonError {
+        code,
+        error,
+        hint,
+        exit_code,
+    };
+    let _ = serde_json::to_writer(&mut *stderr, &payload);
+    let _ = writeln!(stderr);
 }
 
 pub fn run<I, T, R, W1, W2>(args: I, mut stdin: R, mut stdout: W1, mut stderr: W2) -> i32
@@ -38,9 +58,11 @@ where
     W2: Write,
 {
     let raw_args: Vec<OsString> = args.into_iter().map(Into::into).collect();
-    let wants_json = raw_args
-        .iter()
-        .any(|a| a == "--json" || a == "--ndjson");
+    let wants_json = raw_args.iter().any(|a| a == "--json" || a == "--ndjson")
+        || matches!(
+            cli::env_output_format(),
+            Ok(Some(OutputFormat::Json | OutputFormat::Ndjson))
+        );
 
     let cli = match Cli::try_parse_from(&raw_args) {
         Ok(cli) => cli,
@@ -49,12 +71,7 @@ where
             if code == 0 {
                 let _ = write!(stdout, "{err}");
             } else if wants_json {
-                let payload = JsonError {
-                    error: err.to_string(),
-                    exit_code: code,
-                };
-                let _ = serde_json::to_writer(&mut stderr, &payload);
-                let _ = writeln!(stderr);
+                write_json_error(&mut stderr, "USAGE_ERROR", err.to_string(), None, code);
             } else {
                 let _ = write!(stderr, "{err}");
             }
@@ -62,7 +79,24 @@ where
         }
     };
 
-    let format = cli.output_format();
+    let format = match cli.output_format() {
+        Ok(fmt) => fmt,
+        Err(err) => {
+            let code = err.exit_code();
+            if wants_json {
+                write_json_error(
+                    &mut stderr,
+                    err.error_code(),
+                    err.to_string(),
+                    err.hint(),
+                    code,
+                );
+            } else {
+                let _ = writeln!(stderr, "error: {err}");
+            }
+            return code;
+        }
+    };
     let result = dispatch(&cli, format, &mut stdin, &mut stdout, &mut stderr);
 
     match result {
@@ -70,12 +104,13 @@ where
         Err(err) => {
             let code = err.exit_code();
             if matches!(format, OutputFormat::Json | OutputFormat::Ndjson) {
-                let payload = JsonError {
-                    error: err.to_string(),
-                    exit_code: code,
-                };
-                let _ = serde_json::to_writer(&mut stderr, &payload);
-                let _ = writeln!(stderr);
+                write_json_error(
+                    &mut stderr,
+                    err.error_code(),
+                    err.to_string(),
+                    err.hint(),
+                    code,
+                );
             } else {
                 let _ = writeln!(stderr, "error: {err}");
             }
@@ -136,6 +171,9 @@ fn render_mutation_report(
         )?;
         if let Some(bak) = &report.backup_path {
             writeln!(out, "  backup: {bak}")?;
+        }
+        for album_dir in &report.created_albums {
+            writeln!(out, "  album +create {album_dir}")?;
         }
         for op in &report.ops {
             writeln!(out, "  {}", op.format_human())?;
@@ -407,6 +445,84 @@ fn dispatch(
             })?;
             Ok(())
         }
+        Command::Duplicates {
+            album,
+            include_obsolete,
+            limit,
+            offset,
+        } => {
+            let db_path = require_db_path(cli)?;
+            let opts = catalog::DuplicatesOptions {
+                album: album.clone(),
+                include_obsolete: *include_obsolete,
+                limit: *limit,
+                offset: *offset,
+            };
+            if format == OutputFormat::Ndjson {
+                catalog::stream_duplicate_groups(&db_path, &opts, stderr, |group| {
+                    write_ndjson_line(cli.quiet, &group, stdout)?;
+                    Ok(())
+                })?;
+                return Ok(());
+            }
+            let report = catalog::list_duplicates(&db_path, &opts, stderr)?;
+            write_output(format, cli.quiet, &report, stdout, |out| {
+                if report.groups.is_empty() {
+                    return writeln!(out, "No duplicate items found.");
+                }
+                writeln!(
+                    out,
+                    "Duplicates: {} groups ({} items, reclaimable {} bytes)",
+                    report.group_count, report.item_count, report.reclaimable_bytes
+                )?;
+                for (idx, group) in report.groups.iter().enumerate() {
+                    let hash_short: String = group.unique_hash.chars().take(12).collect();
+                    let size_str = group
+                        .file_size
+                        .map_or_else(|| "unknown size".to_string(), |s| format!("{s} B"));
+                    writeln!(
+                        out,
+                        "Group {} ({} items, {}, hash={}):",
+                        idx + 1,
+                        group.count,
+                        size_str,
+                        hash_short
+                    )?;
+                    for item in &group.items {
+                        let root_prefix = item
+                            .root_label
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .map(|l| format!("[{l}] "))
+                            .or_else(|| item.album_root_id.map(|id| format!("[root#{id}] ")))
+                            .unwrap_or_default();
+                        let album_str = item.album.as_deref().unwrap_or("-");
+                        let rating_str = item
+                            .rating
+                            .map_or_else(|| "-".to_string(), |r| r.to_string());
+                        let tags_str = if item.tags.is_empty() {
+                            "-".to_string()
+                        } else {
+                            item.tags.join(",")
+                        };
+                        writeln!(
+                            out,
+                            "  #{}  {}{}/{}  rating={}  pick={}  color={}  tags={}",
+                            item.id,
+                            root_prefix,
+                            album_str.trim_end_matches('/'),
+                            item.name,
+                            rating_str,
+                            item.pick,
+                            item.color,
+                            tags_str
+                        )?;
+                    }
+                }
+                Ok(())
+            })?;
+            Ok(())
+        }
         Command::Query {
             album,
             tag,
@@ -423,8 +539,15 @@ fn dispatch(
             include_obsolete,
             limit,
             offset,
+            count,
+            ids_only,
+            fields,
         } => {
             let db_path = require_db_path(cli)?;
+            let selected_fields = match fields {
+                Some(f) => Some(catalog::validate_query_fields(f)?),
+                None => None,
+            };
             let opts = catalog::QueryOptions {
                 album: album.clone(),
                 tag: tag.clone(),
@@ -442,19 +565,108 @@ fn dispatch(
                 limit: *limit,
                 offset: *offset,
             };
+            if *count {
+                let matched = catalog::count_query_items(&db_path, &opts, stderr)?;
+                let payload = serde_json::json!({ "count": matched });
+                write_output(format, cli.quiet, &payload, stdout, |out| {
+                    writeln!(out, "{matched}")
+                })?;
+                return Ok(());
+            }
+            if *ids_only {
+                if format == OutputFormat::Ndjson {
+                    catalog::stream_query_items(&db_path, &opts, stderr, |item| {
+                        write_ndjson_line(cli.quiet, &item.id, stdout)?;
+                        Ok(())
+                    })?;
+                    return Ok(());
+                }
+                let ids: Vec<i64> = catalog::query_items(&db_path, &opts, stderr)?
+                    .into_iter()
+                    .map(|item| item.id)
+                    .collect();
+                write_output(format, cli.quiet, &ids, stdout, |out| {
+                    for id in &ids {
+                        writeln!(out, "{id}")?;
+                    }
+                    Ok(())
+                })?;
+                return Ok(());
+            }
             if format == OutputFormat::Ndjson {
                 catalog::stream_query_items(&db_path, &opts, stderr, |item| {
-                    write_ndjson_line(cli.quiet, &item, stdout)?;
+                    if let Some(ref f) = selected_fields {
+                        let projected = catalog::project_query_item(&item, f)?;
+                        write_ndjson_line(cli.quiet, &projected, stdout)?;
+                    } else {
+                        write_ndjson_line(cli.quiet, &item, stdout)?;
+                    }
                     Ok(())
                 })?;
                 return Ok(());
             }
             let items = catalog::query_items(&db_path, &opts, stderr)?;
+            if let Some(ref f) = selected_fields {
+                let projected: Vec<serde_json::Value> = items
+                    .iter()
+                    .map(|item| catalog::project_query_item(item, f))
+                    .collect::<Result<Vec<_>, _>>()?;
+                write_output(format, cli.quiet, &projected, stdout, |out| {
+                    if projected.is_empty() {
+                        return writeln!(out, "No matching items.");
+                    }
+                    for obj in &projected {
+                        if let Some(map) = obj.as_object() {
+                            let parts: Vec<String> = f
+                                .iter()
+                                .map(|key| {
+                                    let v = map.get(key).map_or_else(
+                                        || "-".to_string(),
+                                        |val| match val {
+                                            serde_json::Value::String(s) => s.clone(),
+                                            serde_json::Value::Array(arr) => {
+                                                if arr.is_empty() {
+                                                    "-".to_string()
+                                                } else {
+                                                    arr.iter()
+                                                        .map(|e| e.as_str().map_or_else(|| e.to_string(), str::to_string))
+                                                        .collect::<Vec<_>>()
+                                                        .join(",")
+                                                }
+                                            }
+                                            other => other.to_string(),
+                                        },
+                                    );
+                                    format!("{key}={v}")
+                                })
+                                .collect();
+                            writeln!(out, "{}", parts.join("  "))?;
+                        }
+                    }
+                    Ok(())
+                })?;
+                return Ok(());
+            }
+            let multi_root = if format == OutputFormat::Table && !items.is_empty() {
+                catalog::count_collection_roots(&db_path, stderr)? > 1
+            } else {
+                false
+            };
             write_output(format, cli.quiet, &items, stdout, |out| {
                 if items.is_empty() {
                     return writeln!(out, "No matching items.");
                 }
                 for item in &items {
+                    let root_prefix = if multi_root {
+                        item.root_label
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .map(|l| format!("[{l}] "))
+                            .or_else(|| item.album_root_id.map(|id| format!("[root#{id}] ")))
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
                     let rating_str = item
                         .rating
                         .map_or_else(|| "-".to_string(), |r| r.to_string());
@@ -465,8 +677,9 @@ fn dispatch(
                     };
                     writeln!(
                         out,
-                        "#{}  {}  {}  rating={}  pick={}  color={}  tags={}",
+                        "#{}  {}{}  {}  rating={}  pick={}  color={}  tags={}",
                         item.id,
+                        root_prefix,
                         item.album.as_deref().unwrap_or("-"),
                         item.name,
                         rating_str,

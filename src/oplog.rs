@@ -433,6 +433,8 @@ pub struct MutationReport {
     pub backup_path: Option<String>,
     pub target_items: usize,
     pub changed_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub created_albums: Vec<String>,
     pub ops: Vec<JournalOp>,
 }
 
@@ -777,6 +779,32 @@ pub(crate) fn apply_journal_op(conn: &Connection, op: &JournalOp) -> Result<(), 
     Ok(())
 }
 
+fn collect_created_albums(
+    planned_ops: &[JournalOp],
+    disk_plan: &crate::fs_ops::DiskPlan,
+) -> Vec<String> {
+    let mut created: Vec<String> = disk_plan
+        .dirs_to_create
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    for op in planned_ops {
+        if let JournalOp::MoveItem {
+            after_album_id: None,
+            dst_path,
+            ..
+        } = op
+        {
+            if let Some(parent) = Path::new(dst_path).parent() {
+                created.push(parent.display().to_string());
+            }
+        }
+    }
+    created.sort();
+    created.dedup();
+    created
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn commit_and_journal_with_fs<P, E>(
     db_path: &Path,
@@ -795,6 +823,7 @@ where
     let (mut conn, _) = open_for_write(db_path, opts.force)?;
     let oplog_path = resolve_oplog_path(db_path, opts.custom_oplog);
     let (planned_ops, disk_plan) = plan_ops(&conn)?;
+    let created_albums = collect_created_albums(&planned_ops, &disk_plan);
 
     if opts.dry_run || planned_ops.is_empty() {
         return Ok(MutationReport {
@@ -807,6 +836,7 @@ where
             backup_path: None,
             target_items,
             changed_count: planned_ops.len(),
+            created_albums,
             ops: planned_ops,
         });
     }
@@ -845,6 +875,7 @@ where
             backup_path,
             target_items,
             changed_count: 0,
+            created_albums: Vec::new(),
             ops: committed_ops,
         });
     }
@@ -870,6 +901,7 @@ where
         backup_path,
         target_items,
         changed_count: committed_ops.len(),
+        created_albums,
         ops: committed_ops,
     })
 }
