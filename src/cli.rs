@@ -1,7 +1,144 @@
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::collections::HashSet;
+use std::io::Read;
 use std::path::PathBuf;
 
+use crate::error::CliError;
 use crate::output::OutputFormat;
+
+#[derive(Debug, Clone, Args)]
+pub struct MutationFlags {
+    /// Preview planned changes without modifying the Catalog or Operation Journal
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Create a WAL-safe backup snapshot before committing
+    #[arg(long)]
+    pub backup: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct BatchTargetArgs {
+    /// Target Item IDs
+    #[arg(value_name = "ID")]
+    pub ids: Vec<i64>,
+
+    /// Read target Item IDs from stdin (newline, JSON array, or NDJSON)
+    #[arg(long)]
+    pub ids_from_stdin: bool,
+
+    #[command(flatten)]
+    pub mutation: MutationFlags,
+}
+
+fn extract_id_from_json_value(val: &serde_json::Value) -> Result<i64, CliError> {
+    let id = match val {
+        serde_json::Value::Number(n) => n.as_i64(),
+        serde_json::Value::Object(map) => map.get("id").and_then(|v| v.as_i64()),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        CliError::Usage(format!(
+            "Invalid ID entry in stdin JSON (expected integer or object with integer 'id'): {val}"
+        ))
+    })?;
+    if id <= 0 {
+        return Err(CliError::Usage(format!(
+            "Invalid item ID {id} from stdin (must be positive)"
+        )));
+    }
+    Ok(id)
+}
+
+pub fn parse_ids_from_stdin(stdin: &mut dyn Read) -> Result<Vec<i64>, CliError> {
+    let mut raw = String::new();
+    stdin.read_to_string(&mut raw)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut ids = Vec::new();
+    if trimmed.starts_with('[') {
+        let parsed: Vec<serde_json::Value> = serde_json::from_str(trimmed).map_err(|e| {
+            CliError::Usage(format!("Failed to parse JSON ID array from stdin: {e}"))
+        })?;
+        for item in &parsed {
+            ids.push(extract_id_from_json_value(item)?);
+        }
+        return Ok(ids);
+    }
+
+    if trimmed.starts_with('{') {
+        if let Ok(single_obj) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            if single_obj.is_object() {
+                ids.push(extract_id_from_json_value(&single_obj)?);
+                return Ok(ids);
+            }
+        }
+        for (idx, line) in trimmed.lines().enumerate() {
+            let line_trim = line.trim();
+            if line_trim.is_empty() {
+                continue;
+            }
+            let val: serde_json::Value = serde_json::from_str(line_trim).map_err(|e| {
+                CliError::Usage(format!(
+                    "Failed to parse NDJSON item at stdin line {}: {e}",
+                    idx + 1
+                ))
+            })?;
+            ids.push(extract_id_from_json_value(&val)?);
+        }
+        return Ok(ids);
+    }
+
+    for token in trimmed.split_whitespace() {
+        let id: i64 = token.parse().map_err(|_| {
+            CliError::Usage(format!(
+                "Invalid item ID '{token}' from stdin (expected positive integer)"
+            ))
+        })?;
+        if id <= 0 {
+            return Err(CliError::Usage(format!(
+                "Invalid item ID {id} from stdin (must be positive)"
+            )));
+        }
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+pub fn resolve_target_ids(
+    positional_ids: &[i64],
+    ids_from_stdin: bool,
+    stdin: &mut dyn Read,
+) -> Result<Vec<i64>, CliError> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for &id in positional_ids {
+        if id <= 0 {
+            return Err(CliError::Usage(format!(
+                "Invalid item ID {id} (must be positive)"
+            )));
+        }
+        if seen.insert(id) {
+            out.push(id);
+        }
+    }
+    if ids_from_stdin {
+        for id in parse_ids_from_stdin(stdin)? {
+            if seen.insert(id) {
+                out.push(id);
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err(CliError::Usage(
+            "No item IDs provided; pass positional IDs or --ids-from-stdin".to_string(),
+        ));
+    }
+    Ok(out)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CliMediaFilter {
@@ -254,21 +391,8 @@ pub enum Command {
         #[arg(value_name = "RATING", allow_hyphen_values = true)]
         rating: i64,
 
-        /// Target Item IDs
-        #[arg(value_name = "ID")]
-        ids: Vec<i64>,
-
-        /// Read target Item IDs from stdin (newline, JSON array, or NDJSON)
-        #[arg(long)]
-        ids_from_stdin: bool,
-
-        /// Preview planned changes without modifying the Catalog or Operation Journal
-        #[arg(long)]
-        dry_run: bool,
-
-        /// Create a WAL-safe backup snapshot before committing
-        #[arg(long)]
-        backup: bool,
+        #[command(flatten)]
+        targets: BatchTargetArgs,
     },
     /// Batch-set pick and/or color labels on one or more Items
     Label {
@@ -280,21 +404,8 @@ pub enum Command {
         #[arg(long, value_enum)]
         color: Option<CliColorLabel>,
 
-        /// Target Item IDs
-        #[arg(value_name = "ID")]
-        ids: Vec<i64>,
-
-        /// Read target Item IDs from stdin (newline, JSON array, or NDJSON)
-        #[arg(long)]
-        ids_from_stdin: bool,
-
-        /// Preview planned changes without modifying the Catalog or Operation Journal
-        #[arg(long)]
-        dry_run: bool,
-
-        /// Create a WAL-safe backup snapshot before committing
-        #[arg(long)]
-        backup: bool,
+        #[command(flatten)]
+        targets: BatchTargetArgs,
     },
     /// Batch-set (or clear with "") caption on one or more Items
     Caption {
@@ -302,21 +413,8 @@ pub enum Command {
         #[arg(value_name = "TEXT")]
         text: String,
 
-        /// Target Item IDs
-        #[arg(value_name = "ID")]
-        ids: Vec<i64>,
-
-        /// Read target Item IDs from stdin (newline, JSON array, or NDJSON)
-        #[arg(long)]
-        ids_from_stdin: bool,
-
-        /// Preview planned changes without modifying the Catalog or Operation Journal
-        #[arg(long)]
-        dry_run: bool,
-
-        /// Create a WAL-safe backup snapshot before committing
-        #[arg(long)]
-        backup: bool,
+        #[command(flatten)]
+        targets: BatchTargetArgs,
     },
     /// Inspect committed transactions in the Operation Journal newest-first
     History {
@@ -334,13 +432,8 @@ pub enum Command {
         #[arg(long, conflicts_with = "tx_id")]
         last: bool,
 
-        /// Preview inverse operations without modifying the Catalog or Operation Journal
-        #[arg(long)]
-        dry_run: bool,
-
-        /// Create a WAL-safe backup snapshot before committing
-        #[arg(long)]
-        backup: bool,
+        #[command(flatten)]
+        mutation: MutationFlags,
     },
 }
 
@@ -352,13 +445,8 @@ pub enum TagCommand {
         #[arg(value_name = "TAG_PATH")]
         tag_path: String,
 
-        /// Preview planned changes without modifying the Catalog or Operation Journal
-        #[arg(long)]
-        dry_run: bool,
-
-        /// Create a WAL-safe backup snapshot before committing
-        #[arg(long)]
-        backup: bool,
+        #[command(flatten)]
+        mutation: MutationFlags,
     },
     /// Rename an existing Tag
     Rename {
@@ -370,13 +458,8 @@ pub enum TagCommand {
         #[arg(value_name = "NEW_NAME")]
         new_name: String,
 
-        /// Preview planned changes without modifying the Catalog or Operation Journal
-        #[arg(long)]
-        dry_run: bool,
-
-        /// Create a WAL-safe backup snapshot before committing
-        #[arg(long)]
-        backup: bool,
+        #[command(flatten)]
+        mutation: MutationFlags,
     },
     /// Move a Tag (and its subtree) under another parent Tag (or / for root)
     Move {
@@ -388,13 +471,8 @@ pub enum TagCommand {
         #[arg(long, value_name = "PARENT")]
         under: String,
 
-        /// Preview planned changes without modifying the Catalog or Operation Journal
-        #[arg(long)]
-        dry_run: bool,
-
-        /// Create a WAL-safe backup snapshot before committing
-        #[arg(long)]
-        backup: bool,
+        #[command(flatten)]
+        mutation: MutationFlags,
     },
     /// Attach a Tag to one or more Items (auto-creating missing Tags in the path)
     Add {
@@ -402,21 +480,8 @@ pub enum TagCommand {
         #[arg(value_name = "TAG_PATH")]
         tag_path: String,
 
-        /// Target Item IDs
-        #[arg(value_name = "ID")]
-        ids: Vec<i64>,
-
-        /// Read target Item IDs from stdin (newline, JSON array, or NDJSON)
-        #[arg(long)]
-        ids_from_stdin: bool,
-
-        /// Preview planned changes without modifying the Catalog or Operation Journal
-        #[arg(long)]
-        dry_run: bool,
-
-        /// Create a WAL-safe backup snapshot before committing
-        #[arg(long)]
-        backup: bool,
+        #[command(flatten)]
+        targets: BatchTargetArgs,
     },
     /// Detach an existing Tag from one or more Items
     Remove {
@@ -424,20 +489,7 @@ pub enum TagCommand {
         #[arg(value_name = "TAG_PATH")]
         tag_path: String,
 
-        /// Target Item IDs
-        #[arg(value_name = "ID")]
-        ids: Vec<i64>,
-
-        /// Read target Item IDs from stdin (newline, JSON array, or NDJSON)
-        #[arg(long)]
-        ids_from_stdin: bool,
-
-        /// Preview planned changes without modifying the Catalog or Operation Journal
-        #[arg(long)]
-        dry_run: bool,
-
-        /// Create a WAL-safe backup snapshot before committing
-        #[arg(long)]
-        backup: bool,
+        #[command(flatten)]
+        targets: BatchTargetArgs,
     },
 }

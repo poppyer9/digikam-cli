@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::Utc;
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 use crate::backup::create_pre_mutation_backup;
@@ -15,6 +15,14 @@ use crate::schema::open_for_write;
 static TX_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const CROCKFORD_BASE32: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+#[derive(Debug, Clone, Default)]
+pub struct MutationOptions<'a> {
+    pub custom_oplog: Option<&'a Path>,
+    pub dry_run: bool,
+    pub backup: bool,
+    pub force: bool,
+}
 
 pub fn default_oplog_path(db_path: &Path) -> PathBuf {
     let mut os = db_path.as_os_str().to_os_string();
@@ -42,20 +50,17 @@ pub fn generate_tx_id() -> String {
         rand_bytes[..8].copy_from_slice(&(nanos ^ seq.rotate_left(17)).to_be_bytes());
         rand_bytes[8..].copy_from_slice(&(pid as u16).to_be_bytes());
     } else {
-        // Mix in monotonic counter into final 2 bytes so same-ms calls are distinct
         let seq = (TX_COUNTER.fetch_add(1, Ordering::Relaxed) & 0xffff) as u16;
         let existing = u16::from_be_bytes([rand_bytes[8], rand_bytes[9]]);
         rand_bytes[8..].copy_from_slice(&(existing ^ seq).to_be_bytes());
     }
 
     let mut out = [b'0'; 26];
-    // 48-bit timestamp -> 10 base32 chars (top 2 bits zero)
     let mut ts = millis;
     for i in (0..10).rev() {
         out[i] = CROCKFORD_BASE32[(ts & 0x1f) as usize];
         ts >>= 5;
     }
-    // 80-bit randomness -> 16 base32 chars
     let mut bit_buf: u16 = 0;
     let mut bit_count: u8 = 0;
     let mut out_idx = 10;
@@ -235,6 +240,57 @@ impl JournalOp {
             },
         }
     }
+
+    pub fn format_human(&self) -> String {
+        match self {
+            Self::SetRating {
+                item_id,
+                before,
+                after,
+            } => {
+                let b = before.map_or_else(|| "none".to_string(), |v| v.to_string());
+                let a = after.map_or_else(|| "none".to_string(), |v| v.to_string());
+                format!("item #{item_id}  rating: {b} -> {a}")
+            }
+            Self::AddTag {
+                item_id, tag_path, ..
+            } => format!("item #{item_id}  +tag {tag_path}"),
+            Self::RemoveTag {
+                item_id, tag_path, ..
+            } => format!("item #{item_id}  -tag {tag_path}"),
+            Self::SetCaption {
+                item_id,
+                before,
+                after,
+            } => {
+                let b = before.as_deref().unwrap_or("<none>");
+                let a = after.as_deref().unwrap_or("<none>");
+                format!("item #{item_id}  caption: {b:?} -> {a:?}")
+            }
+            Self::TagCreate { path, .. } => format!("tag +create {path}"),
+            Self::TagDelete { path, .. } => format!("tag -delete {path}"),
+            Self::TagRename {
+                tag_id,
+                before_name,
+                after_name,
+                ..
+            } => format!("tag #{tag_id}  rename: {before_name} -> {after_name}"),
+            Self::TagMove {
+                before_path,
+                after_path,
+                ..
+            } => format!("tag move: {before_path} -> {after_path}"),
+            Self::RelocateRoot {
+                root_id,
+                before,
+                after,
+            } => format!(
+                "root #{root_id}  relocate: {} -> {}",
+                before.identifier.as_deref().unwrap_or("<none>"),
+                after.identifier.as_deref().unwrap_or("<none>")
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -262,18 +318,21 @@ pub struct MutationReport {
     pub ops: Vec<JournalOp>,
 }
 
-pub fn append_entry(oplog_path: &Path, entry: &JournalEntry) -> Result<(), CliError> {
+fn open_oplog_append(oplog_path: &Path) -> Result<fs::File, CliError> {
     if let Some(parent) = oplog_path.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
             fs::create_dir_all(parent)?;
         }
     }
-    let mut file = OpenOptions::new()
+    Ok(OpenOptions::new()
         .create(true)
         .append(true)
-        .open(oplog_path)?;
-    serde_json::to_writer(&mut file, entry)
-        .map_err(|e| CliError::Other(format!("Failed to serialize oplog entry: {e}")))?;
+        .open(oplog_path)?)
+}
+
+fn write_journal_entry(file: &mut fs::File, entry: &JournalEntry) -> Result<(), CliError> {
+    serde_json::to_writer(&mut *file, entry)
+        .map_err(|e| CliError::Other(format!("Failed to serialize Operation Journal entry: {e}")))?;
     writeln!(file)?;
     file.flush()?;
     Ok(())
@@ -302,15 +361,24 @@ pub fn read_journal(oplog_path: &Path) -> Result<Vec<JournalEntry>, CliError> {
         entries.push(entry);
     }
 
-    let mut reverted_map: HashMap<String, String> = HashMap::new();
-    for entry in &entries {
-        if let Some(target) = &entry.reverts_tx_id {
-            reverted_map.insert(target.clone(), entry.tx_id.clone());
-        }
+    let mut index_by_tx: HashMap<String, usize> = HashMap::with_capacity(entries.len());
+    for (idx, entry) in entries.iter().enumerate() {
+        index_by_tx.insert(entry.tx_id.clone(), idx);
     }
-    for entry in &mut entries {
-        if let Some(by) = reverted_map.get(&entry.tx_id) {
-            entry.reverted_by = Some(by.clone());
+
+    for i in 0..entries.len() {
+        let Some(target_tx) = entries[i].reverts_tx_id.clone() else {
+            continue;
+        };
+        let undo_tx = entries[i].tx_id.clone();
+        if let Some(&target_idx) = index_by_tx.get(&target_tx) {
+            entries[target_idx].reverted_by = Some(undo_tx);
+            // If `target_tx` was itself an undo entry, reinstate the original tx it reverted.
+            if let Some(reinstated_tx) = entries[target_idx].reverts_tx_id.clone() {
+                if let Some(&orig_idx) = index_by_tx.get(&reinstated_tx) {
+                    entries[orig_idx].reverted_by = None;
+                }
+            }
         }
     }
 
@@ -335,6 +403,35 @@ pub fn run_history(
         entries.truncate(max);
     }
     Ok(entries)
+}
+
+pub(crate) fn ensure_no_sibling_tag_clash(
+    conn: &Connection,
+    pid: i64,
+    name: &str,
+    exclude_tag_id: Option<i64>,
+    context: &str,
+) -> Result<(), CliError> {
+    let clash: Option<i64> = match exclude_tag_id {
+        Some(ex) => conn
+            .query_row(
+                "SELECT id FROM Tags WHERE COALESCE(pid, 0) = ?1 AND name = ?2 AND id != ?3",
+                params![pid, name, ex],
+                |r| r.get(0),
+            )
+            .optional()?,
+        None => conn
+            .query_row(
+                "SELECT id FROM Tags WHERE COALESCE(pid, 0) = ?1 AND name = ?2",
+                params![pid, name],
+                |r| r.get(0),
+            )
+            .optional()?,
+    };
+    if clash.is_some() {
+        return Err(CliError::AlreadyExists(context.to_string()));
+    }
+    Ok(())
 }
 
 fn ensure_item_exists(conn: &Connection, item_id: i64) -> Result<(), CliError> {
@@ -403,8 +500,10 @@ pub(crate) fn apply_caption(
     match caption {
         Some(text) => {
             conn.execute(
-                "INSERT OR REPLACE INTO ImageComments (imageid, type, language, author, comment)
-                 VALUES (?1, 1, 'x-default', '', ?2)",
+                "INSERT INTO ImageComments (imageid, type, language, author, comment)
+                 VALUES (?1, 1, 'x-default', '', ?2)
+                 ON CONFLICT(imageid, type, language, author)
+                 DO UPDATE SET comment = excluded.comment",
                 params![item_id, text],
             )?;
         }
@@ -451,24 +550,37 @@ pub(crate) fn apply_journal_op(conn: &Connection, op: &JournalOp) -> Result<(), 
         JournalOp::TagCreate {
             tag_id, pid, name, ..
         } => {
-            let clash: Option<i64> = conn
-                .query_row(
-                    "SELECT id FROM Tags WHERE COALESCE(pid, 0) = ?1 AND name = ?2 AND id != ?3",
-                    params![pid, name, tag_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if clash.is_some() {
-                return Err(CliError::AlreadyExists(format!(
-                    "Cannot recreate tag '{name}' under parent #{pid}: conflicting tag already exists"
-                )));
+            if *pid != 0 {
+                ensure_tag_exists(conn, *pid)?;
             }
+            ensure_no_sibling_tag_clash(
+                conn,
+                *pid,
+                name,
+                Some(*tag_id),
+                &format!("Cannot recreate tag '{name}' under parent #{pid}: conflicting tag already exists"),
+            )?;
             conn.execute(
                 "INSERT INTO Tags (id, pid, name) VALUES (?1, ?2, ?3)",
                 params![tag_id, pid, name],
             )?;
         }
-        JournalOp::TagDelete { tag_id, .. } => {
+        JournalOp::TagDelete { tag_id, path, .. } => {
+            let child_count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM Tags WHERE COALESCE(pid, 0) = ?1",
+                [tag_id],
+                |r| r.get(0),
+            )?;
+            let item_count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM ImageTags WHERE tagid = ?1",
+                [tag_id],
+                |r| r.get(0),
+            )?;
+            if child_count > 0 || item_count > 0 {
+                return Err(CliError::Usage(format!(
+                    "Cannot undo creation of Tag '{path}' (#{tag_id}): it still has {child_count} child tag(s) and {item_count} tagged item(s); undo dependent transactions first"
+                )));
+            }
             conn.execute("DELETE FROM Tags WHERE id = ?1", [tag_id])?;
         }
         JournalOp::TagRename {
@@ -478,18 +590,13 @@ pub(crate) fn apply_journal_op(conn: &Connection, op: &JournalOp) -> Result<(), 
             ..
         } => {
             ensure_tag_exists(conn, *tag_id)?;
-            let clash: Option<i64> = conn
-                .query_row(
-                    "SELECT id FROM Tags WHERE COALESCE(pid, 0) = ?1 AND name = ?2 AND id != ?3",
-                    params![pid, after_name, tag_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if clash.is_some() {
-                return Err(CliError::AlreadyExists(format!(
-                    "Cannot rename tag #{tag_id} to '{after_name}': sibling already exists"
-                )));
-            }
+            ensure_no_sibling_tag_clash(
+                conn,
+                *pid,
+                after_name,
+                Some(*tag_id),
+                &format!("Cannot rename tag #{tag_id} to '{after_name}': sibling already exists"),
+            )?;
             conn.execute(
                 "UPDATE Tags SET name = ?1 WHERE id = ?2",
                 params![after_name, tag_id],
@@ -505,18 +612,13 @@ pub(crate) fn apply_journal_op(conn: &Connection, op: &JournalOp) -> Result<(), 
             if *after_pid != 0 {
                 ensure_tag_exists(conn, *after_pid)?;
             }
-            let clash: Option<i64> = conn
-                .query_row(
-                    "SELECT id FROM Tags WHERE COALESCE(pid, 0) = ?1 AND name = ?2 AND id != ?3",
-                    params![after_pid, name, tag_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if clash.is_some() {
-                return Err(CliError::AlreadyExists(format!(
-                    "Cannot move tag '{name}' under #{after_pid}: sibling already exists"
-                )));
-            }
+            ensure_no_sibling_tag_clash(
+                conn,
+                *after_pid,
+                name,
+                Some(*tag_id),
+                &format!("Cannot move tag '{name}' under #{after_pid}: sibling already exists"),
+            )?;
             conn.execute(
                 "UPDATE Tags SET pid = ?1 WHERE id = ?2",
                 params![after_pid, tag_id],
@@ -532,7 +634,7 @@ pub(crate) fn apply_journal_op(conn: &Connection, op: &JournalOp) -> Result<(), 
                 .map(|n| n > 0)?;
             if !exists {
                 return Err(CliError::NotFound(format!(
-                    "Cannot undo: AlbumRoot #{root_id} no longer exists in Catalog"
+                    "Cannot undo: Collection Root #{root_id} no longer exists in Catalog"
                 )));
             }
             conn.execute(
@@ -553,14 +655,104 @@ pub(crate) fn apply_journal_op(conn: &Connection, op: &JournalOp) -> Result<(), 
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn commit_and_journal<P, E>(
+    db_path: &Path,
+    opts: &MutationOptions<'_>,
+    command: String,
+    target_items: usize,
+    reverts_tx_id: Option<String>,
+    plan_ops: P,
+    apply_in_tx: E,
+    stderr: &mut dyn Write,
+) -> Result<MutationReport, CliError>
+where
+    P: FnOnce(&Connection) -> Result<Vec<JournalOp>, CliError>,
+    E: FnOnce(&Transaction<'_>) -> Result<Vec<JournalOp>, CliError>,
+{
+    let (mut conn, _) = open_for_write(db_path, opts.force)?;
+    let oplog_path = resolve_oplog_path(db_path, opts.custom_oplog);
+    let planned_ops = plan_ops(&conn)?;
+
+    if opts.dry_run || planned_ops.is_empty() {
+        return Ok(MutationReport {
+            db_path: db_path.display().to_string(),
+            oplog_path: oplog_path.display().to_string(),
+            command,
+            dry_run: opts.dry_run,
+            committed: false,
+            tx_id: None,
+            backup_path: None,
+            target_items,
+            changed_count: planned_ops.len(),
+            ops: planned_ops,
+        });
+    }
+
+    let backup_path = if opts.backup {
+        Some(
+            create_pre_mutation_backup(db_path, stderr)?
+                .display()
+                .to_string(),
+        )
+    } else {
+        None
+    };
+
+    // Open/verify journal file handle before committing SQLite to avoid post-commit path/perm failures.
+    let mut oplog_file = open_oplog_append(&oplog_path)?;
+
+    let committed_ops = {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ops = apply_in_tx(&tx)?;
+        tx.commit()?;
+        ops
+    };
+
+    if committed_ops.is_empty() {
+        return Ok(MutationReport {
+            db_path: db_path.display().to_string(),
+            oplog_path: oplog_path.display().to_string(),
+            command,
+            dry_run: false,
+            committed: false,
+            tx_id: None,
+            backup_path,
+            target_items,
+            changed_count: 0,
+            ops: committed_ops,
+        });
+    }
+
+    let tx_id = generate_tx_id();
+    let entry = JournalEntry {
+        tx_id: tx_id.clone(),
+        timestamp: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        command: command.clone(),
+        reverted_by: None,
+        reverts_tx_id,
+        ops: committed_ops.clone(),
+    };
+    write_journal_entry(&mut oplog_file, &entry)?;
+
+    Ok(MutationReport {
+        db_path: db_path.display().to_string(),
+        oplog_path: oplog_path.display().to_string(),
+        command,
+        dry_run: false,
+        committed: true,
+        tx_id: Some(tx_id),
+        backup_path,
+        target_items,
+        changed_count: committed_ops.len(),
+        ops: committed_ops,
+    })
+}
+
 pub fn run_undo(
     db_path: &Path,
-    custom_oplog: Option<&Path>,
     tx_id: Option<&str>,
     last: bool,
-    dry_run: bool,
-    backup: bool,
-    force: bool,
+    opts: &MutationOptions<'_>,
     stderr: &mut dyn Write,
 ) -> Result<MutationReport, CliError> {
     if tx_id.is_none() && !last {
@@ -569,15 +761,13 @@ pub fn run_undo(
         ));
     }
 
-    let (mut conn, _) = open_for_write(db_path, force)?;
-    let oplog_path = resolve_oplog_path(db_path, custom_oplog);
+    let oplog_path = resolve_oplog_path(db_path, opts.custom_oplog);
     let entries = read_journal(&oplog_path)?;
 
     let target = if let Some(id) = tx_id {
-        entries
-            .iter()
-            .find(|e| e.tx_id == id)
-            .ok_or_else(|| CliError::NotFound(format!("Transaction '{id}' not found in oplog")))?
+        entries.iter().find(|e| e.tx_id == id).ok_or_else(|| {
+            CliError::NotFound(format!("Transaction '{id}' not found in Operation Journal"))
+        })?
     } else {
         entries
             .iter()
@@ -596,62 +786,23 @@ pub fn run_undo(
     }
 
     let inverse_ops: Vec<JournalOp> = target.ops.iter().rev().map(JournalOp::inverse).collect();
+    let preview_ops = inverse_ops.clone();
     let command = format!("undo {}", target.tx_id);
+    let target_tx_id = target.tx_id.clone();
 
-    if dry_run {
-        return Ok(MutationReport {
-            db_path: db_path.display().to_string(),
-            oplog_path: oplog_path.display().to_string(),
-            command,
-            dry_run: true,
-            committed: false,
-            tx_id: None,
-            backup_path: None,
-            target_items: 0,
-            changed_count: inverse_ops.len(),
-            ops: inverse_ops,
-        });
-    }
-
-    let backup_path = if backup {
-        Some(
-            create_pre_mutation_backup(db_path, stderr)?
-                .display()
-                .to_string(),
-        )
-    } else {
-        None
-    };
-
-    {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for op in &inverse_ops {
-            apply_journal_op(&tx, op)?;
-        }
-        tx.commit()?;
-    }
-
-    let new_tx_id = generate_tx_id();
-    let entry = JournalEntry {
-        tx_id: new_tx_id.clone(),
-        timestamp: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-        command: command.clone(),
-        reverted_by: None,
-        reverts_tx_id: Some(target.tx_id.clone()),
-        ops: inverse_ops.clone(),
-    };
-    append_entry(&oplog_path, &entry)?;
-
-    Ok(MutationReport {
-        db_path: db_path.display().to_string(),
-        oplog_path: oplog_path.display().to_string(),
+    commit_and_journal(
+        db_path,
+        opts,
         command,
-        dry_run: false,
-        committed: true,
-        tx_id: Some(new_tx_id),
-        backup_path,
-        target_items: 0,
-        changed_count: inverse_ops.len(),
-        ops: inverse_ops,
-    })
+        0,
+        Some(target_tx_id),
+        |_| Ok(preview_ops),
+        |tx| {
+            for op in &inverse_ops {
+                apply_journal_op(tx, op)?;
+            }
+            Ok(inverse_ops)
+        },
+        stderr,
+    )
 }

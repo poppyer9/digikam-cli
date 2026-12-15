@@ -835,3 +835,116 @@ fn custom_oplog_history_limit_and_relocate_root_undo() {
     assert_eq!(case_sens, 1);
     assert_eq!(rtype, 1);
 }
+
+#[test]
+fn caption_preserves_date_out_of_order_tag_undo_is_blocked_and_undo_of_undo_reinstates_tx() {
+    let (_tmp, db, ids) = setup_catalog_with_three_items();
+    let db_str = db.to_str().unwrap();
+    let id1 = ids[0].to_string();
+
+    // 1. Seed ImageComments.date on id1 and verify caption update + undo preserves id and date
+    let (orig_comment_id, orig_date): (i64, String) = {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute(
+            "UPDATE ImageComments SET date = '2026-05-10T12:00:00Z'
+             WHERE imageid = ?1 AND type = 1 AND language = 'x-default' AND author = ''",
+            [ids[0]],
+        )
+        .unwrap();
+        conn.query_row(
+            "SELECT id, date FROM ImageComments
+             WHERE imageid = ?1 AND type = 1 AND language = 'x-default' AND author = ''",
+            [ids[0]],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+    let (code, _out, stderr) = run_cli(&["--db", db_str, "--json", "caption", "New cap", &id1]);
+    assert_eq!(code, 0, "caption update failed: stderr={stderr}");
+    {
+        let conn = Connection::open(&db).unwrap();
+        let (cid, cdate, ctext): (i64, Option<String>, String) = conn
+            .query_row(
+                "SELECT id, date, comment FROM ImageComments
+                 WHERE imageid = ?1 AND type = 1 AND language = 'x-default' AND author = ''",
+                [ids[0]],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(cid, orig_comment_id);
+        assert_eq!(cdate.as_deref(), Some(orig_date.as_str()));
+        assert_eq!(ctext, "New cap");
+    }
+
+    // 2. Undo-of-undo reinstates original transaction so undo --last can reverse it again
+    let (code, r_out, stderr) = run_cli(&["--db", db_str, "--json", "rate", "5", &id1]);
+    assert_eq!(code, 0, "rate failed: stderr={stderr}");
+    let rate_tx = serde_json::from_str::<Value>(&r_out).unwrap()["tx_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (code, u1_out, stderr) = run_cli(&["--db", db_str, "--json", "undo", &rate_tx]);
+    assert_eq!(code, 0, "undo1 failed: stderr={stderr}");
+    let undo1_tx = serde_json::from_str::<Value>(&u1_out).unwrap()["tx_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Undo the undo (redo rate 5)
+    let (code, _u2_out, stderr) = run_cli(&["--db", db_str, "--json", "undo", &undo1_tx]);
+    assert_eq!(code, 0, "undo of undo failed: stderr={stderr}");
+
+    // Original rate_tx should now have reverted_by = null and undo --last should undo it!
+    let (code, hout, stderr) = run_cli(&["--db", db_str, "--json", "history"]);
+    assert_eq!(code, 0, "history failed: stderr={stderr}");
+    let hist: Vec<Value> = serde_json::from_str(&hout).unwrap();
+    let rate_entry = hist.iter().find(|e| e["tx_id"] == rate_tx).unwrap();
+    assert!(rate_entry["reverted_by"].is_null());
+
+    let (code, _out, stderr) = run_cli(&["--db", db_str, "--json", "undo", "--last"]);
+    assert_eq!(code, 0, "undo --last after redo failed: stderr={stderr}");
+    {
+        let conn = Connection::open(&db).unwrap();
+        let rating: Option<i64> = conn
+            .query_row(
+                "SELECT rating FROM ImageInformation WHERE imageid = ?1",
+                [ids[0]],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rating, Some(2));
+    }
+
+    // 3. Out-of-order tag create undo is blocked cleanly when dependent child tags/items exist
+    let (code, t_out, stderr) =
+        run_cli(&["--db", db_str, "--json", "tag", "create", "ParentTag"]);
+    assert_eq!(code, 0, "tag create ParentTag failed: stderr={stderr}");
+    let parent_tx = serde_json::from_str::<Value>(&t_out).unwrap()["tx_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (code, _out, stderr) = run_cli(&[
+        "--db",
+        db_str,
+        "--json",
+        "tag",
+        "add",
+        "ParentTag/ChildTag",
+        &id1,
+    ]);
+    assert_eq!(code, 0, "tag add ChildTag failed: stderr={stderr}");
+
+    // Attempting to undo ParentTag creation while ChildTag exists must fail cleanly
+    let (code, _out, err) = run_cli(&["--db", db_str, "undo", &parent_tx]);
+    assert_eq!(code, 2, "expected usage error blocking cascade undo: {err}");
+
+    // 4. Table dry-run output formats human-readable preview (no Debug structs)
+    let (code, table_out, stderr) =
+        run_cli(&["--db", db_str, "rate", "5", &id1, "--dry-run"]);
+    assert_eq!(code, 0, "table dry-run failed: stderr={stderr}");
+    assert!(table_out.contains("DRY-RUN"), "table_out={table_out}");
+    assert!(table_out.contains("rating: 2 -> 5"), "table_out={table_out}");
+    assert!(!table_out.contains("SetRating"), "table_out={table_out}");
+}
