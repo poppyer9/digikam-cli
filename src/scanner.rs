@@ -12,27 +12,51 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 use walkdir::{DirEntry, WalkDir};
 
-use crate::cli::MediaFilter;
 use crate::error::CliError;
 use crate::fingerprint::compute_unique_hash_v3_with_size;
 use crate::metadata::exiftool::ExifToolWorker;
-use crate::metadata::xmp::{find_sidecar_path, parse_xmp_file};
-use crate::metadata::{extract_native, ExtractedMetadata, MetadataFallback};
+use crate::metadata::xmp::find_sidecar_path;
+use crate::metadata::{
+    detect_media_format, extract_native, overlay_sidecar, ExtractedMetadata, MetadataFallback,
+    RAW_EXTENSIONS,
+};
 use crate::schema::open_for_write;
 use crate::schema::seed::{COLOR_LABEL_TAGS, INTERNAL_TAGS_ROOT, PICK_LABEL_TAGS};
 
-pub const ITEM_STATUS_VISIBLE: i64 = 1;
-pub const ITEM_STATUS_MISSING: i64 = 3;
-pub const CATEGORY_IMAGE: i64 = 1;
-pub const CATEGORY_VIDEO: i64 = 2;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaFilter {
+    Photos,
+    Videos,
+    All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i64)]
+pub enum ItemStatus {
+    Visible = 1,
+    Missing = 3,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i64)]
+pub enum ItemCategory {
+    Image = 1,
+    Video = 2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i64)]
+enum CommentType {
+    Comment = 1,
+    Headline = 2,
+    Title = 3,
+}
 
 const IMAGE_EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "jpe", "mpo", "jp2", "j2k", "jpx", "jpc", "pgx", "tif", "tiff", "png", "exr",
     "eps", "fit", "fts", "fits", "gif", "xbm", "xpm", "ppm", "pbm", "pgm", "pnm", "pic", "ico",
     "icns", "pgf", "bmp", "pcx", "tga", "sgi", "rgb", "rgba", "bw", "heic", "heif", "hif", "jxl",
-    "avif", "wbmp", "webp", "psd", "psb", "xcf", "kra", "ora", "dng", "cr2", "cr3", "nef", "nrw",
-    "arw", "srf", "sr2", "orf", "rw2", "pef", "raf", "raw", "srw", "3fr", "fff", "mrw", "erf",
-    "kdc", "dcr", "rwl", "iiq", "x3f",
+    "avif", "wbmp", "webp", "psd", "psb", "xcf", "kra", "ora",
 ];
 
 const VIDEO_EXTENSIONS: &[&str] = &[
@@ -44,7 +68,6 @@ const ALWAYS_IGNORED_NAMES: &[&str] = &[
     ".dtrash",
     "@eaDir",
     ".@__thumb",
-    "Photos Library.photoslibrary",
     ".DS_Store",
     "Thumbs.db",
 ];
@@ -84,7 +107,7 @@ struct DiscoveredFile {
     abs_path: PathBuf,
     album_rel: String,
     name: String,
-    category: i64,
+    category: ItemCategory,
     file_size: i64,
     mod_date: String,
     mod_epoch_secs: i64,
@@ -100,12 +123,12 @@ struct ExistingItem {
     file_size: Option<i64>,
 }
 
-fn classify_extension(path: &Path) -> Option<i64> {
+fn classify_extension(path: &Path) -> Option<ItemCategory> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    if IMAGE_EXTENSIONS.contains(&ext.as_str()) {
-        Some(CATEGORY_IMAGE)
+    if IMAGE_EXTENSIONS.contains(&ext.as_str()) || RAW_EXTENSIONS.contains(&ext.as_str()) {
+        Some(ItemCategory::Image)
     } else if VIDEO_EXTENSIONS.contains(&ext.as_str()) {
-        Some(CATEGORY_VIDEO)
+        Some(ItemCategory::Video)
     } else {
         None
     }
@@ -114,8 +137,8 @@ fn classify_extension(path: &Path) -> Option<i64> {
 fn media_allowed(filter: MediaFilter, category: i64) -> bool {
     match filter {
         MediaFilter::All => true,
-        MediaFilter::Photos => category == CATEGORY_IMAGE,
-        MediaFilter::Videos => category == CATEGORY_VIDEO,
+        MediaFilter::Photos => category == ItemCategory::Image as i64,
+        MediaFilter::Videos => category == ItemCategory::Video as i64,
     }
 }
 
@@ -189,9 +212,8 @@ fn modification_dates_match(stored: Option<&str>, current_secs: i64) -> bool {
     (stored_secs - current_secs).abs() <= 1
 }
 
-fn relative_album_path(root: &Path, file_path: &Path) -> String {
-    let parent = file_path.parent().unwrap_or(root);
-    match parent.strip_prefix(root) {
+fn relative_album_path(root: &Path, dir_path: &Path) -> String {
+    match dir_path.strip_prefix(root) {
         Ok(rel) if rel.as_os_str().is_empty() => "/".to_string(),
         Ok(rel) => format!("/{}", rel.to_string_lossy().replace('\\', "/")),
         Err(_) => "/".to_string(),
@@ -210,7 +232,10 @@ fn extract_query_param(identifier: &str, key: &str) -> Option<String> {
     None
 }
 
-fn resolve_root_path_from_row(identifier: Option<&str>, specific_path: Option<&str>) -> Option<PathBuf> {
+fn resolve_root_path_from_row(
+    identifier: Option<&str>,
+    specific_path: Option<&str>,
+) -> Option<PathBuf> {
     let ident = identifier?;
     let base = extract_query_param(ident, "mountpath")
         .or_else(|| extract_query_param(ident, "path"))?;
@@ -235,8 +260,12 @@ fn find_or_create_album_root(conn: &Connection, canon_root: &Path) -> Result<i64
 
     for row in rows {
         let (id, identifier, specific_path) = row?;
-        if let Some(resolved) = resolve_root_path_from_row(identifier.as_deref(), specific_path.as_deref()) {
-            let matches = fs::canonicalize(&resolved).map(|c| c == canon_root).unwrap_or(false)
+        if let Some(resolved) =
+            resolve_root_path_from_row(identifier.as_deref(), specific_path.as_deref())
+        {
+            let matches = fs::canonicalize(&resolved)
+                .map(|c| c == canon_root)
+                .unwrap_or(false)
                 || resolved == canon_root;
             if matches {
                 return Ok(id);
@@ -259,7 +288,10 @@ fn find_or_create_album_root(conn: &Connection, canon_root: &Path) -> Result<i64
     Ok(conn.last_insert_rowid())
 }
 
-fn discover_files(opts: &ScanOptions, canon_root: &Path) -> Result<(Vec<DiscoveredFile>, BTreeMap<String, String>), CliError> {
+fn discover_files(
+    opts: &ScanOptions,
+    canon_root: &Path,
+) -> Result<(Vec<DiscoveredFile>, BTreeMap<String, String>), CliError> {
     let ignores = build_globset(&opts.ignore_globs)?;
     let mut files = Vec::new();
     let mut album_mtimes: BTreeMap<String, String> = BTreeMap::new();
@@ -273,14 +305,11 @@ fn discover_files(opts: &ScanOptions, canon_root: &Path) -> Result<(Vec<Discover
         let entry = entry.map_err(|e| CliError::Other(format!("Walk error: {e}")))?;
         let path = entry.path();
         if entry.file_type().is_dir() {
-            let rel = match path.strip_prefix(canon_root) {
-                Ok(r) if r.as_os_str().is_empty() => "/".to_string(),
-                Ok(r) => format!("/{}", r.to_string_lossy().replace('\\', "/")),
-                Err(_) => "/".to_string(),
-            };
-            let meta = entry.metadata().map_err(|e| CliError::Other(format!("Metadata error: {e}")))?;
+            let meta = entry
+                .metadata()
+                .map_err(|e| CliError::Other(format!("Metadata error: {e}")))?;
             let (mod_str, _) = format_utc_iso(meta.modified()?);
-            album_mtimes.insert(rel, mod_str);
+            album_mtimes.insert(relative_album_path(canon_root, path), mod_str);
             continue;
         }
         if !entry.file_type().is_file() {
@@ -289,11 +318,13 @@ fn discover_files(opts: &ScanOptions, canon_root: &Path) -> Result<(Vec<Discover
         let Some(category) = classify_extension(path) else {
             continue;
         };
-        if !media_allowed(opts.media, category) {
+        if !media_allowed(opts.media, category as i64) {
             continue;
         }
 
-        let meta = entry.metadata().map_err(|e| CliError::Other(format!("Metadata error: {e}")))?;
+        let meta = entry
+            .metadata()
+            .map_err(|e| CliError::Other(format!("Metadata error: {e}")))?;
         let mut effective_mtime = meta.modified()?;
         if let Some(sidecar) = find_sidecar_path(path) {
             if let Ok(sc_meta) = fs::metadata(&sidecar) {
@@ -311,7 +342,7 @@ fn discover_files(opts: &ScanOptions, canon_root: &Path) -> Result<(Vec<Discover
         };
         let (fs_creation_date, _) = format_utc_iso(fs_creation_ts);
         let name = entry.file_name().to_string_lossy().into_owned();
-        let album_rel = relative_album_path(canon_root, path);
+        let album_rel = relative_album_path(canon_root, path.parent().unwrap_or(canon_root));
 
         files.push(DiscoveredFile {
             abs_path: path.to_path_buf(),
@@ -382,12 +413,54 @@ fn find_internal_label_tag_id(conn: &Connection, name: &str) -> Result<Option<i6
         .optional()?)
 }
 
+fn sync_exclusive_internal_label(
+    conn: &Connection,
+    image_id: i64,
+    group_names: &[&str],
+    selected_idx: Option<i64>,
+) -> Result<(), CliError> {
+    let Some(idx) = selected_idx else {
+        return Ok(());
+    };
+    let Some(&target_name) = group_names.get(idx as usize) else {
+        return Ok(());
+    };
+    for &name in group_names {
+        if let Some(tid) = find_internal_label_tag_id(conn, name)? {
+            conn.execute(
+                "DELETE FROM ImageTags WHERE imageid = ?1 AND tagid = ?2",
+                params![image_id, tid],
+            )?;
+        }
+    }
+    if let Some(tid) = find_internal_label_tag_id(conn, target_name)? {
+        conn.execute(
+            "INSERT OR IGNORE INTO ImageTags (imageid, tagid) VALUES (?1, ?2)",
+            params![image_id, tid],
+        )?;
+    }
+    Ok(())
+}
+
 fn persist_item_metadata(
     conn: &Connection,
     image_id: i64,
     file: &DiscoveredFile,
     meta: &ExtractedMetadata,
+    is_update: bool,
 ) -> Result<(), CliError> {
+    if is_update {
+        for table in [
+            "ImageMetadata",
+            "VideoMetadata",
+            "ImagePositions",
+            "ImageComments",
+            "ImageTags",
+        ] {
+            conn.execute(&format!("DELETE FROM {table} WHERE imageid = ?1"), [image_id])?;
+        }
+    }
+
     let creation = meta
         .creation_date
         .as_deref()
@@ -439,17 +512,15 @@ fn persist_item_metadata(
     if meta.has_video_metadata() {
         conn.execute(
             "REPLACE INTO VideoMetadata
-                (imageid, aspectRatio, audioBitRate, audioChannelType, audioCompressor, duration, frameRate, videoCodec)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                (imageid, aspectRatio, duration, frameRate, videoCodec, audioCompressor)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 image_id,
                 meta.aspect_ratio,
-                meta.audio_bit_rate,
-                meta.audio_channel_type,
-                meta.audio_compressor,
                 meta.duration_ms,
                 meta.frame_rate,
                 meta.video_codec,
+                meta.audio_compressor,
             ],
         )?;
     }
@@ -471,21 +542,21 @@ fn persist_item_metadata(
     }
 
     for (ctype, text_opt) in [
-        (1i64, meta.comment.as_deref()),
-        (2i64, meta.headline.as_deref()),
-        (3i64, meta.title.as_deref()),
+        (CommentType::Comment, meta.comment.as_deref()),
+        (CommentType::Headline, meta.headline.as_deref()),
+        (CommentType::Title, meta.title.as_deref()),
     ] {
         if let Some(text) = text_opt {
             conn.execute(
                 "INSERT OR REPLACE INTO ImageComments (imageid, type, language, author, comment)
                  VALUES (?1, ?2, 'x-default', '', ?3)",
-                params![image_id, ctype, text],
+                params![image_id, ctype as i64, text],
             )?;
         }
     }
 
-    for kw in &meta.keywords {
-        if let Some(tag_id) = get_or_create_tag_path(conn, kw)? {
+    for tag_path in &meta.tag_paths {
+        if let Some(tag_id) = get_or_create_tag_path(conn, tag_path)? {
             conn.execute(
                 "INSERT OR IGNORE INTO ImageTags (imageid, tagid) VALUES (?1, ?2)",
                 params![image_id, tag_id],
@@ -493,45 +564,31 @@ fn persist_item_metadata(
         }
     }
 
-    if let Some(pick) = meta.pick_label {
-        if let Some(&name) = PICK_LABEL_TAGS.get(pick as usize) {
-            // Clear any previous Pick Label internal tag on this image before assigning.
-            for old_name in PICK_LABEL_TAGS {
-                if let Some(old_id) = find_internal_label_tag_id(conn, old_name)? {
-                    conn.execute(
-                        "DELETE FROM ImageTags WHERE imageid = ?1 AND tagid = ?2",
-                        params![image_id, old_id],
-                    )?;
-                }
-            }
-            if let Some(tag_id) = find_internal_label_tag_id(conn, name)? {
-                conn.execute(
-                    "INSERT OR IGNORE INTO ImageTags (imageid, tagid) VALUES (?1, ?2)",
-                    params![image_id, tag_id],
-                )?;
-            }
-        }
-    }
+    sync_exclusive_internal_label(conn, image_id, PICK_LABEL_TAGS, meta.pick_label)?;
+    sync_exclusive_internal_label(conn, image_id, COLOR_LABEL_TAGS, meta.color_label)?;
 
-    if let Some(color) = meta.color_label {
-        if let Some(&name) = COLOR_LABEL_TAGS.get(color as usize) {
-            for old_name in COLOR_LABEL_TAGS {
-                if let Some(old_id) = find_internal_label_tag_id(conn, old_name)? {
-                    conn.execute(
-                        "DELETE FROM ImageTags WHERE imageid = ?1 AND tagid = ?2",
-                        params![image_id, old_id],
-                    )?;
-                }
-            }
-            if let Some(tag_id) = find_internal_label_tag_id(conn, name)? {
-                conn.execute(
-                    "INSERT OR IGNORE INTO ImageTags (imageid, tagid) VALUES (?1, ?2)",
-                    params![image_id, tag_id],
-                )?;
-            }
-        }
-    }
+    Ok(())
+}
 
+fn update_image_row(
+    conn: &Connection,
+    image_id: i64,
+    file: &DiscoveredFile,
+    hash: &str,
+) -> Result<(), CliError> {
+    conn.execute(
+        "UPDATE Images
+         SET status = ?1, category = ?2, modificationDate = ?3, fileSize = ?4, uniqueHash = ?5
+         WHERE id = ?6",
+        params![
+            ItemStatus::Visible as i64,
+            file.category as i64,
+            file.mod_date,
+            file.file_size,
+            hash,
+            image_id,
+        ],
+    )?;
     Ok(())
 }
 
@@ -626,7 +683,7 @@ pub fn run_scan_with_fallback(
         let existing = existing_items.get(&key);
 
         let unchanged = existing.is_some_and(|ex| {
-            ex.status == ITEM_STATUS_VISIBLE
+            ex.status == ItemStatus::Visible as i64
                 && ex.file_size == Some(file.file_size)
                 && modification_dates_match(ex.mod_date.as_deref(), file.mod_epoch_secs)
         });
@@ -654,31 +711,23 @@ pub fn run_scan_with_fallback(
             .into_par_iter()
             .map(|(file, album_id, existing_id)| {
                 let (hash, _) = compute_unique_hash_v3_with_size(&file.abs_path)?;
+                let is_video = file.category == ItemCategory::Video;
                 let mut warning = None;
                 let mut meta = if opts.exiftool_only {
                     let fb = fallback.expect("checked above");
                     exiftool_used.store(true, Ordering::Relaxed);
                     let mut m = fb.extract(&file.abs_path)?;
-                    if let Some(sidecar) = find_sidecar_path(&file.abs_path) {
-                        if let Ok(xmp_meta) = parse_xmp_file(&sidecar) {
-                            m.overlay(xmp_meta);
-                        }
-                    }
+                    overlay_sidecar(&file.abs_path, &mut m);
                     m
                 } else {
-                    let (mut native, parsed_native) =
-                        extract_native(&file.abs_path, file.category == CATEGORY_VIDEO);
+                    let (mut native, parsed_native) = extract_native(&file.abs_path, is_video);
                     if !parsed_native && can_use_fallback {
                         if let Some(fb) = fallback {
                             exiftool_used.store(true, Ordering::Relaxed);
                             match fb.extract(&file.abs_path) {
                                 Ok(fb_meta) => {
                                     native.overlay(fb_meta);
-                                    if let Some(sidecar) = find_sidecar_path(&file.abs_path) {
-                                        if let Ok(xmp_meta) = parse_xmp_file(&sidecar) {
-                                            native.overlay(xmp_meta);
-                                        }
-                                    }
+                                    overlay_sidecar(&file.abs_path, &mut native);
                                 }
                                 Err(err) => {
                                     warning = Some(format!(
@@ -692,11 +741,7 @@ pub fn run_scan_with_fallback(
                     native
                 };
                 if meta.format.is_none() {
-                    meta.format = file
-                        .abs_path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(|s| s.to_ascii_uppercase());
+                    meta.format = detect_media_format(&file.abs_path, is_video);
                 }
                 Ok(ComputedItem {
                     file,
@@ -720,22 +765,11 @@ pub fn run_scan_with_fallback(
             let _ = writeln!(stderr, "{w}");
             warnings.fetch_add(1, Ordering::Relaxed);
         }
-        let image_id = if let Some(id) = item.existing_id {
-            tx.execute(
-                "UPDATE Images
-                 SET status = ?1, category = ?2, modificationDate = ?3, fileSize = ?4, uniqueHash = ?5
-                 WHERE id = ?6",
-                params![
-                    ITEM_STATUS_VISIBLE,
-                    item.file.category,
-                    item.file.mod_date,
-                    item.file.file_size,
-                    item.hash,
-                    id,
-                ],
-            )?;
+
+        let (image_id, is_update) = if let Some(id) = item.existing_id {
+            update_image_row(&tx, id, &item.file, &item.hash)?;
             items_updated += 1;
-            id
+            (id, true)
         } else {
             let check_existing: Option<i64> = tx
                 .query_row(
@@ -745,21 +779,9 @@ pub fn run_scan_with_fallback(
                 )
                 .optional()?;
             if let Some(id) = check_existing {
-                tx.execute(
-                    "UPDATE Images
-                     SET status = ?1, category = ?2, modificationDate = ?3, fileSize = ?4, uniqueHash = ?5
-                     WHERE id = ?6",
-                    params![
-                        ITEM_STATUS_VISIBLE,
-                        item.file.category,
-                        item.file.mod_date,
-                        item.file.file_size,
-                        item.hash,
-                        id,
-                    ],
-                )?;
+                update_image_row(&tx, id, &item.file, &item.hash)?;
                 items_updated += 1;
-                id
+                (id, true)
             } else {
                 tx.execute(
                     "INSERT INTO Images (album, name, status, category, modificationDate, fileSize, uniqueHash)
@@ -767,19 +789,19 @@ pub fn run_scan_with_fallback(
                     params![
                         item.album_id,
                         item.file.name,
-                        ITEM_STATUS_VISIBLE,
-                        item.file.category,
+                        ItemStatus::Visible as i64,
+                        item.file.category as i64,
                         item.file.mod_date,
                         item.file.file_size,
                         item.hash,
                     ],
                 )?;
                 items_added += 1;
-                tx.last_insert_rowid()
+                (tx.last_insert_rowid(), false)
             }
         };
 
-        persist_item_metadata(&tx, image_id, &item.file, &item.meta)?;
+        persist_item_metadata(&tx, image_id, &item.file, &item.meta, is_update)?;
     }
 
     let mut items_obsoleted = 0usize;
@@ -789,10 +811,10 @@ pub fn run_scan_with_fallback(
             if opts.prune_missing {
                 tx.execute("DELETE FROM Images WHERE id = ?1", [existing.id])?;
                 items_pruned += 1;
-            } else if existing.status != ITEM_STATUS_MISSING {
+            } else if existing.status != ItemStatus::Missing as i64 {
                 tx.execute(
                     "UPDATE Images SET status = ?1 WHERE id = ?2",
-                    params![ITEM_STATUS_MISSING, existing.id],
+                    params![ItemStatus::Missing as i64, existing.id],
                 )?;
                 items_obsoleted += 1;
             }

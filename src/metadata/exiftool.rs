@@ -1,23 +1,29 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{mpsc, Mutex, OnceLock};
+use std::thread;
+use std::time::Duration;
 
 use serde_json::Value;
 
 use crate::error::CliError;
+use crate::metadata::xmp::clean_tag_path;
 use crate::metadata::{format_gps_dms_string, normalize_exif_datetime, ExtractedMetadata, MetadataFallback};
+
+const DEFAULT_TIMEOUT_SECS: u64 = 30;
 
 #[derive(Debug)]
 struct WorkerProcess {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    lines_rx: mpsc::Receiver<Result<String, String>>,
     next_id: u64,
+    timeout: Duration,
 }
 
 impl WorkerProcess {
-    fn spawn() -> Result<Self, CliError> {
+    fn spawn(timeout: Duration) -> Result<Self, CliError> {
         let mut child = Command::new("exiftool")
             .args(["-stay_open", "True", "-@", "-"])
             .stdin(Stdio::piped())
@@ -35,11 +41,36 @@ impl WorkerProcess {
             .take()
             .ok_or_else(|| CliError::Other("Missing exiftool stdout pipe".to_string()))?;
 
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) => {
+                        let _ = tx.send(Err("exiftool process terminated unexpectedly".to_string()));
+                        break;
+                    }
+                    Ok(_) => {
+                        if tx.send(Ok(line.clone())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("exiftool read error: {e}")));
+                        break;
+                    }
+                }
+            }
+        });
+
         Ok(Self {
             child,
             stdin,
-            stdout: BufReader::new(stdout),
+            lines_rx: rx,
             next_id: 1,
+            timeout,
         })
     }
 
@@ -59,19 +90,24 @@ impl WorkerProcess {
 
         let sentinel = format!("{{ready{id}}}");
         let mut buf = String::new();
-        let mut line = String::new();
         loop {
-            line.clear();
-            let n = self.stdout.read_line(&mut line)?;
-            if n == 0 {
-                return Err(CliError::Other(
-                    "exiftool process terminated unexpectedly".to_string(),
-                ));
+            match self.lines_rx.recv_timeout(self.timeout) {
+                Ok(Ok(line)) => {
+                    if line.trim() == sentinel {
+                        break;
+                    }
+                    buf.push_str(&line);
+                }
+                Ok(Err(msg)) => return Err(CliError::Other(msg)),
+                Err(_) => {
+                    let _ = self.child.kill();
+                    return Err(CliError::Other(format!(
+                        "exiftool timed out after {}s on '{}'",
+                        self.timeout.as_secs(),
+                        path.display()
+                    )));
+                }
             }
-            if line.trim() == sentinel {
-                break;
-            }
-            buf.push_str(&line);
         }
 
         let arr: Value = serde_json::from_str(&buf)
@@ -92,10 +128,21 @@ impl Drop for WorkerProcess {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ExifToolWorker {
     available: OnceLock<bool>,
     proc: Mutex<Option<WorkerProcess>>,
+    timeout: Duration,
+}
+
+impl Default for ExifToolWorker {
+    fn default() -> Self {
+        Self {
+            available: OnceLock::new(),
+            proc: Mutex::new(None),
+            timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+        }
+    }
 }
 
 fn json_str(obj: &Value, keys: &[&str]) -> Option<String> {
@@ -147,26 +194,26 @@ fn json_f64(obj: &Value, keys: &[&str]) -> Option<f64> {
     None
 }
 
-fn json_keywords(obj: &Value) -> Vec<String> {
+fn json_tag_paths(obj: &Value) -> Vec<String> {
     let mut out = Vec::new();
     for key in ["TagsList", "HierarchicalSubject", "Subject", "Keywords"] {
         if let Some(v) = obj.get(key) {
             match v {
                 Value::Array(items) => {
                     for item in items {
-                        if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                            let normalized = s.replace('|', "/");
-                            if !out.contains(&normalized) {
-                                out.push(normalized);
+                        if let Some(tp) = item.as_str().and_then(clean_tag_path) {
+                            if !out.contains(&tp) {
+                                out.push(tp);
                             }
                         }
                     }
                 }
                 Value::String(s) => {
                     for part in s.split(',') {
-                        let t = part.trim().replace('|', "/");
-                        if !t.is_empty() && !out.contains(&t) {
-                            out.push(t);
+                        if let Some(tp) = clean_tag_path(part) {
+                            if !out.contains(&tp) {
+                                out.push(tp);
+                            }
                         }
                     }
                 }
@@ -200,14 +247,15 @@ pub fn map_exiftool_json(obj: &Value) -> ExtractedMetadata {
         flash: json_i64(obj, &["Flash"]),
         white_balance: json_i64(obj, &["WhiteBalance"]),
         metering_mode: json_i64(obj, &["MeteringMode"]),
-        duration_ms: json_f64(obj, &["Duration"]).map(|secs| ((secs * 1000.0).round() as i64).to_string()),
+        duration_ms: json_f64(obj, &["Duration"])
+            .map(|secs| ((secs * 1000.0).round() as i64).to_string()),
         frame_rate: json_str(obj, &["VideoFrameRate"]),
         video_codec: json_str(obj, &["CompressorID", "VideoCodec"]),
         audio_compressor: json_str(obj, &["AudioFormat"]),
         comment: json_str(obj, &["Description", "ImageDescription", "UserComment"]),
         headline: json_str(obj, &["Headline"]),
         title: json_str(obj, &["Title"]),
-        keywords: json_keywords(obj),
+        tag_paths: json_tag_paths(obj),
         pick_label: json_i64(obj, &["PickLabel"]).filter(|p| (0..=3).contains(p)),
         color_label: json_i64(obj, &["ColorLabel"]).filter(|c| (0..=9).contains(c)),
         ..Default::default()
@@ -218,9 +266,9 @@ pub fn map_exiftool_json(obj: &Value) -> ExtractedMetadata {
         json_f64(obj, &["GPSLongitude"]),
     ) {
         meta.latitude_number = Some(lat);
-        meta.latitude = Some(format_gps_dms_string(lat.abs(), 'N', 'S', lat));
+        meta.latitude = Some(format_gps_dms_string(lat, 'N', 'S'));
         meta.longitude_number = Some(lon);
-        meta.longitude = Some(format_gps_dms_string(lon.abs(), 'E', 'W', lon));
+        meta.longitude = Some(format_gps_dms_string(lon, 'E', 'W'));
     }
     meta.altitude = json_f64(obj, &["GPSAltitude"]);
     meta
@@ -244,10 +292,14 @@ impl MetadataFallback for ExifToolWorker {
             .lock()
             .map_err(|_| CliError::Other("exiftool mutex poisoned".to_string()))?;
         if guard.is_none() {
-            *guard = Some(WorkerProcess::spawn()?);
+            *guard = Some(WorkerProcess::spawn(self.timeout)?);
         }
         let proc = guard.as_mut().expect("spawned above");
-        let obj = proc.query_json(path)?;
-        Ok(map_exiftool_json(&obj))
+        let res = proc.query_json(path);
+        if res.is_err() {
+            // Reset broken/timed-out worker so next item spawns a clean one.
+            *guard = None;
+        }
+        Ok(map_exiftool_json(&res?))
     }
 }

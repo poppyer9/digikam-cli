@@ -7,6 +7,41 @@ use std::path::Path;
 
 use crate::error::CliError;
 
+pub const RAW_EXTENSIONS: &[&str] = &[
+    "dng", "cr2", "cr3", "nef", "nrw", "arw", "srf", "sr2", "orf", "rw2", "pef", "raf", "raw",
+    "srw", "3fr", "fff", "mrw", "erf", "kdc", "dcr", "rwl", "iiq", "x3f",
+];
+
+pub fn is_raw_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| RAW_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+pub fn detect_media_format(path: &Path, is_video: bool) -> Option<String> {
+    let ext = path.extension()?.to_str()?.to_ascii_uppercase();
+    if is_video {
+        return Some(match ext.as_str() {
+            "MPEG" | "MPG" | "MPE" => "MPEG".to_string(),
+            "ASF" | "WMV" => "WMV".to_string(),
+            "AVI" | "DIVX" => "AVI".to_string(),
+            "MKV" | "MKS" => "MKV".to_string(),
+            "M4V" | "MOV" | "M2V" => "MOV".to_string(),
+            "3GP" | "3G2" => "3GP".to_string(),
+            _ => ext,
+        });
+    }
+    if RAW_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()) {
+        return Some(format!("RAW-{ext}"));
+    }
+    Some(match ext.as_str() {
+        "JPEG" | "JPE" => "JPG".to_string(),
+        "TIF" => "TIFF".to_string(),
+        "HIF" | "HEIC" => "HEIF".to_string(),
+        _ => ext,
+    })
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ExtractedMetadata {
     pub width: Option<i64>,
@@ -36,8 +71,6 @@ pub struct ExtractedMetadata {
     pub frame_rate: Option<String>,
     pub video_codec: Option<String>,
     pub audio_compressor: Option<String>,
-    pub audio_channel_type: Option<String>,
-    pub audio_bit_rate: Option<String>,
     // GPS
     pub latitude: Option<String>,
     pub latitude_number: Option<f64>,
@@ -48,8 +81,8 @@ pub struct ExtractedMetadata {
     pub comment: Option<String>,
     pub headline: Option<String>,
     pub title: Option<String>,
-    // Tags & Labels
-    pub keywords: Vec<String>,
+    // Tags & Internal Labels
+    pub tag_paths: Vec<String>,
     pub pick_label: Option<i64>,
     pub color_label: Option<i64>,
 }
@@ -77,8 +110,6 @@ impl ExtractedMetadata {
             || self.frame_rate.is_some()
             || self.video_codec.is_some()
             || self.audio_compressor.is_some()
-            || self.audio_channel_type.is_some()
-            || self.audio_bit_rate.is_some()
     }
 
     pub fn overlay(&mut self, other: ExtractedMetadata) {
@@ -114,8 +145,6 @@ impl ExtractedMetadata {
         take_some!(frame_rate);
         take_some!(video_codec);
         take_some!(audio_compressor);
-        take_some!(audio_channel_type);
-        take_some!(audio_bit_rate);
         take_some!(latitude);
         take_some!(latitude_number);
         take_some!(longitude);
@@ -126,9 +155,9 @@ impl ExtractedMetadata {
         take_some!(title);
         take_some!(pick_label);
         take_some!(color_label);
-        for kw in other.keywords {
-            if !self.keywords.contains(&kw) {
-                self.keywords.push(kw);
+        for tp in other.tag_paths {
+            if !self.tag_paths.contains(&tp) {
+                self.tag_paths.push(tp);
             }
         }
     }
@@ -146,14 +175,13 @@ pub fn normalize_exif_datetime(raw: &str) -> Option<String> {
         return None;
     }
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
-        return Some(dt.with_timezone(&chrono::Utc).format("%Y-%m-%dT%H:%M:%SZ").to_string());
+        return Some(
+            dt.with_timezone(&chrono::Utc)
+                .format("%Y-%m-%dT%H:%M:%SZ")
+                .to_string(),
+        );
     }
-    // EXIF format: "YYYY:MM:DD HH:MM:SS"
-    for fmt in [
-        "%Y:%m:%d %H:%M:%S",
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%dT%H:%M:%S",
-    ] {
+    for fmt in ["%Y:%m:%d %H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"] {
         if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(trimmed, fmt) {
             return Some(naive.and_utc().format("%Y-%m-%dT%H:%M:%SZ").to_string());
         }
@@ -165,13 +193,22 @@ pub fn normalize_exif_datetime(raw: &str) -> Option<String> {
     None
 }
 
-pub fn format_gps_dms_string(deg_abs: f64, pos_hem: char, neg_hem: char, signed_val: f64) -> String {
+pub fn format_gps_dms_string(signed_val: f64, pos_hem: char, neg_hem: char) -> String {
     let hem = if signed_val < 0.0 { neg_hem } else { pos_hem };
-    let d = deg_abs.floor() as u32;
-    let rem = (deg_abs - (d as f64)) * 60.0;
+    let abs_val = signed_val.abs();
+    let d = abs_val.floor() as u32;
+    let rem = (abs_val - (d as f64)) * 60.0;
     let m = rem.floor() as u32;
     let s = (rem - (m as f64)) * 60.0;
     format!("{d},{m},{s:.2}{hem}")
+}
+
+pub fn overlay_sidecar(media_path: &Path, meta: &mut ExtractedMetadata) {
+    if let Some(sidecar) = xmp::find_sidecar_path(media_path) {
+        if let Ok(xmp_meta) = xmp::parse_xmp_file(&sidecar) {
+            meta.overlay(xmp_meta);
+        }
+    }
 }
 
 pub fn extract_native(path: &Path, is_video: bool) -> (ExtractedMetadata, bool) {
@@ -180,12 +217,6 @@ pub fn extract_native(path: &Path, is_video: bool) -> (ExtractedMetadata, bool) 
     } else {
         image::extract_image_metadata(path)
     };
-
-    if let Some(sidecar) = xmp::find_sidecar_path(path) {
-        if let Ok(xmp_meta) = xmp::parse_xmp_file(&sidecar) {
-            meta.overlay(xmp_meta);
-        }
-    }
-
+    overlay_sidecar(path, &mut meta);
     (meta, parsed_native)
 }

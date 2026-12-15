@@ -23,7 +23,7 @@ pub fn parse_xmp_file(path: &Path) -> Result<ExtractedMetadata, CliError> {
     Ok(parse_xmp_str(&xml))
 }
 
-fn clean_keyword(raw: &str) -> Option<String> {
+pub fn clean_tag_path(raw: &str) -> Option<String> {
     let mut s = raw.trim().replace('|', "/");
     for pat in ["_Digikam_root_tag_/", "/_Digikam_root_tag_", "_Digikam_root_tag_"] {
         if s.contains(pat) {
@@ -93,7 +93,7 @@ fn collect_list_items(node: roxmltree::Node<'_, '_>, out: &mut Vec<String>) {
     for desc in node.descendants() {
         if desc.tag_name().name() == "li" {
             found_li = true;
-            if let Some(txt) = desc.text().and_then(clean_keyword) {
+            if let Some(txt) = desc.text().and_then(clean_tag_path) {
                 if !out.contains(&txt) {
                     out.push(txt);
                 }
@@ -101,11 +101,71 @@ fn collect_list_items(node: roxmltree::Node<'_, '_>, out: &mut Vec<String>) {
         }
     }
     if !found_li {
-        if let Some(txt) = node.text().and_then(clean_keyword) {
+        if let Some(txt) = node.text().and_then(clean_tag_path) {
             if !out.contains(&txt) {
                 out.push(txt);
             }
         }
+    }
+}
+
+fn apply_xmp_scalar(out: &mut ExtractedMetadata, name: &str, raw_val: &str) {
+    let val = raw_val.trim();
+    if val.is_empty() {
+        return;
+    }
+    match name {
+        "Rating" => {
+            if let Ok(r) = val.parse::<i64>() {
+                if (0..=5).contains(&r) {
+                    out.rating = Some(r);
+                }
+            }
+        }
+        "PickLabel" => {
+            if let Ok(p) = val.parse::<i64>() {
+                if (0..=3).contains(&p) {
+                    out.pick_label = Some(p);
+                }
+            }
+        }
+        "ColorLabel" => {
+            if let Ok(c) = val.parse::<i64>() {
+                if (0..=9).contains(&c) {
+                    out.color_label = Some(c);
+                }
+            }
+        }
+        "Orientation" => {
+            if let Ok(o) = val.parse::<i64>() {
+                if (1..=8).contains(&o) {
+                    out.orientation = Some(o);
+                }
+            }
+        }
+        "Make" => out.make = Some(val.to_string()),
+        "Model" => out.model = Some(val.to_string()),
+        "Lens" | "LensModel" => out.lens = Some(val.to_string()),
+        "DateTimeOriginal" | "CreateDate" | "DateCreated" if out.creation_date.is_none() => {
+            out.creation_date = normalize_exif_datetime(val);
+        }
+        "DateTimeDigitized" if out.digitization_date.is_none() => {
+            out.digitization_date = normalize_exif_datetime(val);
+        }
+        "Headline" => out.headline = Some(val.to_string()),
+        "GPSLatitude" => {
+            if let Some(lat) = parse_xmp_gps_coord(val) {
+                out.latitude_number = Some(lat);
+                out.latitude = Some(format_gps_dms_string(lat, 'N', 'S'));
+            }
+        }
+        "GPSLongitude" => {
+            if let Some(lon) = parse_xmp_gps_coord(val) {
+                out.longitude_number = Some(lon);
+                out.longitude = Some(format_gps_dms_string(lon, 'E', 'W'));
+            }
+        }
+        _ => {}
     }
 }
 
@@ -117,73 +177,13 @@ pub fn parse_xmp_str(xml: &str) -> ExtractedMetadata {
 
     for node in doc.descendants().filter(|n| n.is_element()) {
         for attr in node.attributes() {
-            let val = attr.value().trim();
-            if val.is_empty() {
-                continue;
-            }
-            match attr.name() {
-                "Rating" => {
-                    if let Ok(r) = val.parse::<i64>() {
-                        if (0..=5).contains(&r) {
-                            out.rating = Some(r);
-                        }
-                    }
-                }
-                "PickLabel" => {
-                    if let Ok(p) = val.parse::<i64>() {
-                        if (0..=3).contains(&p) {
-                            out.pick_label = Some(p);
-                        }
-                    }
-                }
-                "ColorLabel" => {
-                    if let Ok(c) = val.parse::<i64>() {
-                        if (0..=9).contains(&c) {
-                            out.color_label = Some(c);
-                        }
-                    }
-                }
-                "Orientation" => {
-                    if let Ok(o) = val.parse::<i64>() {
-                        if (1..=8).contains(&o) {
-                            out.orientation = Some(o);
-                        }
-                    }
-                }
-                "Make" => out.make = Some(val.to_string()),
-                "Model" => out.model = Some(val.to_string()),
-                "Lens" | "LensModel" => out.lens = Some(val.to_string()),
-                "DateTimeOriginal" | "CreateDate" | "DateCreated" => {
-                    if out.creation_date.is_none() {
-                        out.creation_date = normalize_exif_datetime(val);
-                    }
-                }
-                "DateTimeDigitized" => {
-                    if out.digitization_date.is_none() {
-                        out.digitization_date = normalize_exif_datetime(val);
-                    }
-                }
-                "Headline" => out.headline = Some(val.to_string()),
-                "GPSLatitude" => {
-                    if let Some(lat) = parse_xmp_gps_coord(val) {
-                        out.latitude_number = Some(lat);
-                        out.latitude = Some(format_gps_dms_string(lat.abs(), 'N', 'S', lat));
-                    }
-                }
-                "GPSLongitude" => {
-                    if let Some(lon) = parse_xmp_gps_coord(val) {
-                        out.longitude_number = Some(lon);
-                        out.longitude = Some(format_gps_dms_string(lon.abs(), 'E', 'W', lon));
-                    }
-                }
-                _ => {}
-            }
+            apply_xmp_scalar(&mut out, attr.name(), attr.value());
         }
 
         let name = node.tag_name().name();
         match name {
             "TagsList" | "hierarchicalSubject" | "subject" => {
-                collect_list_items(node, &mut out.keywords);
+                collect_list_items(node, &mut out.tag_paths);
             }
             "description" => {
                 if let Some(text) = extract_alt_or_text(node) {
@@ -195,38 +195,11 @@ pub fn parse_xmp_str(xml: &str) -> ExtractedMetadata {
                     out.title = Some(text);
                 }
             }
-            "Headline" => {
-                if let Some(text) = node.text().map(str::trim).filter(|t| !t.is_empty()) {
-                    out.headline = Some(text.to_string());
+            _ => {
+                if let Some(text) = node.text() {
+                    apply_xmp_scalar(&mut out, name, text);
                 }
             }
-            "Rating" => {
-                if let Some(r) = node.text().and_then(|t| t.trim().parse::<i64>().ok()) {
-                    if (0..=5).contains(&r) {
-                        out.rating = Some(r);
-                    }
-                }
-            }
-            "PickLabel" => {
-                if let Some(p) = node.text().and_then(|t| t.trim().parse::<i64>().ok()) {
-                    if (0..=3).contains(&p) {
-                        out.pick_label = Some(p);
-                    }
-                }
-            }
-            "ColorLabel" => {
-                if let Some(c) = node.text().and_then(|t| t.trim().parse::<i64>().ok()) {
-                    if (0..=9).contains(&c) {
-                        out.color_label = Some(c);
-                    }
-                }
-            }
-            "DateTimeOriginal" | "CreateDate" | "DateCreated" if out.creation_date.is_none() => {
-                if let Some(txt) = node.text() {
-                    out.creation_date = normalize_exif_datetime(txt);
-                }
-            }
-            _ => {}
         }
     }
 

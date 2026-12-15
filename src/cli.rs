@@ -4,10 +4,20 @@ use std::path::PathBuf;
 use crate::output::OutputFormat;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum MediaFilter {
+pub enum CliMediaFilter {
     Photos,
     Videos,
     All,
+}
+
+impl From<CliMediaFilter> for crate::scanner::MediaFilter {
+    fn from(value: CliMediaFilter) -> Self {
+        match value {
+            CliMediaFilter::Photos => Self::Photos,
+            CliMediaFilter::Videos => Self::Videos,
+            CliMediaFilter::All => Self::All,
+        }
+    }
 }
 
 #[derive(Debug, Parser)]
@@ -76,8 +86,8 @@ pub enum Command {
         root_path: PathBuf,
 
         /// Filter media categories to index
-        #[arg(long, value_enum, default_value_t = MediaFilter::All)]
-        media: MediaFilter,
+        #[arg(long, value_enum, default_value_t = CliMediaFilter::All)]
+        media: CliMediaFilter,
 
         /// Ignore (modificationDate, fileSize) cache and rescan all items
         #[arg(long)]

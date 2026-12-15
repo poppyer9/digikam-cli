@@ -4,20 +4,7 @@ use std::path::Path;
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
 
-use crate::metadata::ExtractedMetadata;
-
-fn detect_video_format(path: &Path) -> Option<String> {
-    let ext = path.extension()?.to_str()?.to_ascii_uppercase();
-    match ext.as_str() {
-        "MPEG" | "MPG" | "MPE" => Some("MPEG".to_string()),
-        "ASF" | "WMV" => Some("WMV".to_string()),
-        "AVI" | "DIVX" => Some("AVI".to_string()),
-        "MKV" | "MKS" => Some("MKV".to_string()),
-        "M4V" | "MOV" | "M2V" => Some("MOV".to_string()),
-        "3GP" | "3G2" => Some("3GP".to_string()),
-        other => Some(other.to_string()),
-    }
-}
+use crate::metadata::{detect_media_format, ExtractedMetadata};
 
 fn read_u32_be(r: &mut File) -> Option<u32> {
     let mut b = [0u8; 4];
@@ -100,6 +87,46 @@ fn parse_tkhd(f: &mut File, start: u64, end: u64, out: &mut ExtractedMetadata) {
     }
 }
 
+fn parse_mdhd(f: &mut File, start: u64, end: u64) -> Option<u32> {
+    if end - start < 16 || f.seek(SeekFrom::Start(start)).is_err() {
+        return None;
+    }
+    let mut vf = [0u8; 4];
+    f.read_exact(&mut vf).ok()?;
+    let offset = if vf[0] == 1 { 20 } else { 12 };
+    if end - start < offset + 4 || f.seek(SeekFrom::Start(start + offset)).is_err() {
+        return None;
+    }
+    read_u32_be(f).filter(|&ts| ts > 0)
+}
+
+fn parse_stts(
+    f: &mut File,
+    start: u64,
+    end: u64,
+    mdhd_timescale: Option<u32>,
+    out: &mut ExtractedMetadata,
+) {
+    let Some(timescale) = mdhd_timescale else {
+        return;
+    };
+    if end - start < 16 || f.seek(SeekFrom::Start(start + 4)).is_err() {
+        return;
+    }
+    let entry_count = read_u32_be(f).unwrap_or(0);
+    if entry_count == 0 {
+        return;
+    }
+    let _sample_count = read_u32_be(f).unwrap_or(0);
+    let sample_delta = read_u32_be(f).unwrap_or(0);
+    if sample_delta > 0 && out.frame_rate.is_none() && out.video_codec.is_some() {
+        let fps = (timescale as f64) / (sample_delta as f64);
+        if (1.0..=240.0).contains(&fps) {
+            out.frame_rate = Some(format!("{fps:.2}"));
+        }
+    }
+}
+
 fn parse_stsd(f: &mut File, start: u64, end: u64, out: &mut ExtractedMetadata) {
     if end - start < 16 || f.seek(SeekFrom::Start(start + 8)).is_err() {
         return;
@@ -125,7 +152,14 @@ fn parse_stsd(f: &mut File, start: u64, end: u64, out: &mut ExtractedMetadata) {
     }
 }
 
-fn walk_mp4_boxes(f: &mut File, start: u64, end: u64, depth: usize, out: &mut ExtractedMetadata) {
+fn walk_mp4_boxes(
+    f: &mut File,
+    start: u64,
+    end: u64,
+    depth: usize,
+    mdhd_timescale: &mut Option<u32>,
+    out: &mut ExtractedMetadata,
+) {
     if depth > 6 {
         return;
     }
@@ -161,12 +195,18 @@ fn walk_mp4_boxes(f: &mut File, start: u64, end: u64, depth: usize, out: &mut Ex
         let box_end = pos + box_size;
 
         match &kind {
-            b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" => {
-                walk_mp4_boxes(f, payload_start, box_end, depth + 1, out);
+            b"moov" | b"mdia" | b"minf" | b"stbl" => {
+                walk_mp4_boxes(f, payload_start, box_end, depth + 1, mdhd_timescale, out);
+            }
+            b"trak" => {
+                let mut track_ts = None;
+                walk_mp4_boxes(f, payload_start, box_end, depth + 1, &mut track_ts, out);
             }
             b"mvhd" => parse_mvhd(f, payload_start, box_end, out),
             b"tkhd" => parse_tkhd(f, payload_start, box_end, out),
+            b"mdhd" => *mdhd_timescale = parse_mdhd(f, payload_start, box_end),
             b"stsd" => parse_stsd(f, payload_start, box_end, out),
+            b"stts" => parse_stts(f, payload_start, box_end, *mdhd_timescale, out),
             _ => {}
         }
 
@@ -176,7 +216,7 @@ fn walk_mp4_boxes(f: &mut File, start: u64, end: u64, depth: usize, out: &mut Ex
 
 pub fn extract_video_metadata(path: &Path) -> (ExtractedMetadata, bool) {
     let mut meta = ExtractedMetadata {
-        format: detect_video_format(path),
+        format: detect_media_format(path, true),
         ..Default::default()
     };
 
@@ -191,8 +231,11 @@ pub fn extract_video_metadata(path: &Path) -> (ExtractedMetadata, bool) {
     }
 
     let mut head = [0u8; 8];
-    if file.read_exact(&mut head).is_ok() && &head[4..8] == b"ftyp" {
-        walk_mp4_boxes(&mut file, 0, file_len, 0, &mut meta);
+    if file.read_exact(&mut head).is_ok()
+        && matches!(&head[4..8], b"ftyp" | b"moov" | b"wide" | b"free" | b"mdat")
+    {
+        let mut ts = None;
+        walk_mp4_boxes(&mut file, 0, file_len, 0, &mut ts, &mut meta);
         let parsed = meta.duration_ms.is_some() || meta.width.is_some() || meta.video_codec.is_some();
         return (meta, parsed);
     }

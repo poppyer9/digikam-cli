@@ -197,7 +197,7 @@ fn dispatch(
             let opts = scanner::ScanOptions {
                 db_path,
                 root_path: root_path.clone(),
-                media: *media,
+                media: (*media).into(),
                 full_rescan: *full_rescan,
                 no_exiftool: *no_exiftool,
                 exiftool_only: *exiftool_only,
