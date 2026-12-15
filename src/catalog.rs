@@ -265,7 +265,7 @@ pub const QUERY_ITEM_FIELDS: &[&str] = &[
 pub fn validate_query_fields(fields: &[String]) -> Result<Vec<String>, CliError> {
     if fields.is_empty() {
         return Err(CliError::Usage(format!(
-            "--fields cannot be empty (valid fields: {})",
+            "Query field list cannot be empty (valid fields: {})",
             QUERY_ITEM_FIELDS.join(", ")
         )));
     }
@@ -274,7 +274,7 @@ pub fn validate_query_fields(fields: &[String]) -> Result<Vec<String>, CliError>
         let f = raw.trim();
         if !QUERY_ITEM_FIELDS.contains(&f) {
             return Err(CliError::Usage(format!(
-                "Unknown --fields entry '{f}' (valid fields: {})",
+                "Unknown query field '{f}' (valid fields: {})",
                 QUERY_ITEM_FIELDS.join(", ")
             )));
         }
@@ -1126,17 +1126,63 @@ fn build_query_parts(
     }))
 }
 
+struct TagContext {
+    path_map: HashMap<i64, String>,
+    internal_ids: HashSet<i64>,
+    pick_by_id: HashMap<i64, &'static str>,
+    color_by_id: HashMap<i64, &'static str>,
+}
+
+impl TagContext {
+    fn load(conn: &Connection) -> Result<Self, CliError> {
+        let nodes = load_tag_nodes(conn)?;
+        let path_map = build_tag_paths(&nodes);
+        let internal_ids = load_internal_tag_ids(conn, &nodes, &path_map)?;
+        let (pick_by_id, color_by_id) = internal_label_maps(&nodes, &internal_ids);
+        Ok(Self {
+            path_map,
+            internal_ids,
+            pick_by_id,
+            color_by_id,
+        })
+    }
+
+    fn populate_item_tags(
+        &self,
+        tag_lookup: &mut rusqlite::Statement<'_>,
+        item_id: i64,
+        pick_out: &mut String,
+        color_out: &mut String,
+        tags_out: &mut Vec<String>,
+    ) -> Result<(), CliError> {
+        let tag_rows = tag_lookup.query_map([item_id], |r| r.get::<_, i64>(0))?;
+        for tr in tag_rows {
+            let tag_id = tr?;
+            if let Some(&pick) = self.pick_by_id.get(&tag_id) {
+                *pick_out = pick.to_string();
+            } else if let Some(&color) = self.color_by_id.get(&tag_id) {
+                *color_out = color.to_string();
+            } else if !self.internal_ids.contains(&tag_id) {
+                if let Some(path) = self.path_map.get(&tag_id) {
+                    tags_out.push(path.clone());
+                }
+            }
+        }
+        tags_out.sort();
+        tags_out.dedup();
+        Ok(())
+    }
+}
+
 pub fn count_query_items(
     db_path: &Path,
     opts: &QueryOptions,
     stderr: &mut dyn Write,
 ) -> Result<i64, CliError> {
     let (conn, _) = open_for_read(db_path, stderr)?;
-    let nodes = load_tag_nodes(&conn)?;
-    let path_map = build_tag_paths(&nodes);
-    let internal_ids = load_internal_tag_ids(&conn, &nodes, &path_map)?;
+    let tag_ctx = TagContext::load(&conn)?;
 
-    let Some(parts) = build_query_parts(&conn, opts, &internal_ids)? else {
+    let Some(parts) = build_query_parts(&conn, opts, &tag_ctx.internal_ids)? else {
         return Ok(0);
     };
 
@@ -1167,11 +1213,9 @@ where
     F: FnMut(QueryItem) -> Result<(), CliError>,
 {
     let (conn, _) = open_for_read(db_path, stderr)?;
-    let nodes = load_tag_nodes(&conn)?;
-    let path_map = build_tag_paths(&nodes);
-    let internal_ids = load_internal_tag_ids(&conn, &nodes, &path_map)?;
+    let tag_ctx = TagContext::load(&conn)?;
 
-    let Some(parts) = build_query_parts(&conn, opts, &internal_ids)? else {
+    let Some(parts) = build_query_parts(&conn, opts, &tag_ctx.internal_ids)? else {
         return Ok(());
     };
 
@@ -1224,7 +1268,6 @@ where
         parts.cte_sql, parts.dup_join_sql, parts.where_sql
     );
 
-    let (pick_by_id, color_by_id) = internal_label_maps(&nodes, &internal_ids);
     let mut stmt = conn.prepare(&sql)?;
     let mut tag_lookup = conn.prepare("SELECT tagid FROM ImageTags WHERE imageid = ?1")?;
 
@@ -1276,13 +1319,9 @@ where
 
     for row in rows {
         let mut item = row?;
-        populate_item_tags_and_labels(
+        tag_ctx.populate_item_tags(
             &mut tag_lookup,
             item.id,
-            &pick_by_id,
-            &color_by_id,
-            &internal_ids,
-            &path_map,
             &mut item.pick,
             &mut item.color,
             &mut item.tags,
@@ -1290,36 +1329,6 @@ where
         on_item(item)?;
     }
 
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn populate_item_tags_and_labels(
-    tag_lookup: &mut rusqlite::Statement<'_>,
-    item_id: i64,
-    pick_by_id: &HashMap<i64, &'static str>,
-    color_by_id: &HashMap<i64, &'static str>,
-    internal_ids: &HashSet<i64>,
-    path_map: &HashMap<i64, String>,
-    pick_out: &mut String,
-    color_out: &mut String,
-    tags_out: &mut Vec<String>,
-) -> Result<(), CliError> {
-    let tag_rows = tag_lookup.query_map([item_id], |r| r.get::<_, i64>(0))?;
-    for tr in tag_rows {
-        let tag_id = tr?;
-        if let Some(&pick) = pick_by_id.get(&tag_id) {
-            *pick_out = pick.to_string();
-        } else if let Some(&color) = color_by_id.get(&tag_id) {
-            *color_out = color.to_string();
-        } else if !internal_ids.contains(&tag_id) {
-            if let Some(path) = path_map.get(&tag_id) {
-                tags_out.push(path.clone());
-            }
-        }
-    }
-    tags_out.sort();
-    tags_out.dedup();
     Ok(())
 }
 
@@ -1333,10 +1342,7 @@ where
     F: FnMut(DuplicateGroup) -> Result<(), CliError>,
 {
     let (conn, _) = open_for_read(db_path, stderr)?;
-    let nodes = load_tag_nodes(&conn)?;
-    let path_map = build_tag_paths(&nodes);
-    let internal_ids = load_internal_tag_ids(&conn, &nodes, &path_map)?;
-    let (pick_by_id, color_by_id) = internal_label_maps(&nodes, &internal_ids);
+    let tag_ctx = TagContext::load(&conn)?;
 
     let status_clause = if opts.include_obsolete {
         ""
@@ -1482,13 +1488,9 @@ where
 
     for row in rows {
         let (unique_hash, file_size, mut item) = row?;
-        populate_item_tags_and_labels(
+        tag_ctx.populate_item_tags(
             &mut tag_lookup,
             item.id,
-            &pick_by_id,
-            &color_by_id,
-            &internal_ids,
-            &path_map,
             &mut item.pick,
             &mut item.color,
             &mut item.tags,

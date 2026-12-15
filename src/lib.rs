@@ -49,6 +49,42 @@ fn write_json_error(
     let _ = writeln!(stderr);
 }
 
+fn emit_cli_error(err: &CliError, json_mode: bool, stderr: &mut dyn Write) -> i32 {
+    let code = err.exit_code();
+    if json_mode {
+        write_json_error(
+            stderr,
+            err.error_code(),
+            err.to_string(),
+            err.hint(),
+            code,
+        );
+    } else {
+        let _ = writeln!(stderr, "error: {err}");
+    }
+    code
+}
+
+fn format_root_prefix(root_label: Option<&str>, album_root_id: Option<i64>) -> String {
+    root_label
+        .filter(|s| !s.is_empty())
+        .map(|l| format!("[{l}] "))
+        .or_else(|| album_root_id.map(|id| format!("[root#{id}] ")))
+        .unwrap_or_default()
+}
+
+fn format_rating(rating: Option<i64>) -> String {
+    rating.map_or_else(|| "-".to_string(), |r| r.to_string())
+}
+
+fn format_tags(tags: &[String]) -> String {
+    if tags.is_empty() {
+        "-".to_string()
+    } else {
+        tags.join(",")
+    }
+}
+
 pub fn run<I, T, R, W1, W2>(args: I, mut stdin: R, mut stdout: W1, mut stderr: W2) -> i32
 where
     I: IntoIterator<Item = T>,
@@ -81,41 +117,17 @@ where
 
     let format = match cli.output_format() {
         Ok(fmt) => fmt,
-        Err(err) => {
-            let code = err.exit_code();
-            if wants_json {
-                write_json_error(
-                    &mut stderr,
-                    err.error_code(),
-                    err.to_string(),
-                    err.hint(),
-                    code,
-                );
-            } else {
-                let _ = writeln!(stderr, "error: {err}");
-            }
-            return code;
-        }
+        Err(err) => return emit_cli_error(&err, wants_json, &mut stderr),
     };
     let result = dispatch(&cli, format, &mut stdin, &mut stdout, &mut stderr);
 
     match result {
         Ok(()) => exit_code::OK,
-        Err(err) => {
-            let code = err.exit_code();
-            if matches!(format, OutputFormat::Json | OutputFormat::Ndjson) {
-                write_json_error(
-                    &mut stderr,
-                    err.error_code(),
-                    err.to_string(),
-                    err.hint(),
-                    code,
-                );
-            } else {
-                let _ = writeln!(stderr, "error: {err}");
-            }
-            code
-        }
+        Err(err) => emit_cli_error(
+            &err,
+            matches!(format, OutputFormat::Json | OutputFormat::Ndjson),
+            &mut stderr,
+        ),
     }
 }
 
@@ -489,33 +501,26 @@ fn dispatch(
                         hash_short
                     )?;
                     for item in &group.items {
-                        let root_prefix = item
-                            .root_label
-                            .as_deref()
-                            .filter(|s| !s.is_empty())
-                            .map(|l| format!("[{l}] "))
-                            .or_else(|| item.album_root_id.map(|id| format!("[root#{id}] ")))
-                            .unwrap_or_default();
-                        let album_str = item.album.as_deref().unwrap_or("-");
-                        let rating_str = item
-                            .rating
-                            .map_or_else(|| "-".to_string(), |r| r.to_string());
-                        let tags_str = if item.tags.is_empty() {
-                            "-".to_string()
-                        } else {
-                            item.tags.join(",")
-                        };
+                        let root_prefix =
+                            format_root_prefix(item.root_label.as_deref(), item.album_root_id);
+                        let location = item.full_path.clone().unwrap_or_else(|| {
+                            match item.album.as_deref() {
+                                Some(album) => {
+                                    format!("{}/{}", album.trim_end_matches('/'), item.name)
+                                }
+                                None => item.name.clone(),
+                            }
+                        });
                         writeln!(
                             out,
-                            "  #{}  {}{}/{}  rating={}  pick={}  color={}  tags={}",
+                            "  #{}  {}{}  rating={}  pick={}  color={}  tags={}",
                             item.id,
                             root_prefix,
-                            album_str.trim_end_matches('/'),
-                            item.name,
-                            rating_str,
+                            location,
+                            format_rating(item.rating),
                             item.pick,
                             item.color,
-                            tags_str
+                            format_tags(&item.tags)
                         )?;
                     }
                 }
@@ -658,22 +663,9 @@ fn dispatch(
                 }
                 for item in &items {
                     let root_prefix = if multi_root {
-                        item.root_label
-                            .as_deref()
-                            .filter(|s| !s.is_empty())
-                            .map(|l| format!("[{l}] "))
-                            .or_else(|| item.album_root_id.map(|id| format!("[root#{id}] ")))
-                            .unwrap_or_default()
+                        format_root_prefix(item.root_label.as_deref(), item.album_root_id)
                     } else {
                         String::new()
-                    };
-                    let rating_str = item
-                        .rating
-                        .map_or_else(|| "-".to_string(), |r| r.to_string());
-                    let tags_str = if item.tags.is_empty() {
-                        "-".to_string()
-                    } else {
-                        item.tags.join(",")
                     };
                     writeln!(
                         out,
@@ -682,10 +674,10 @@ fn dispatch(
                         root_prefix,
                         item.album.as_deref().unwrap_or("-"),
                         item.name,
-                        rating_str,
+                        format_rating(item.rating),
                         item.pick,
                         item.color,
-                        tags_str
+                        format_tags(&item.tags)
                     )?;
                 }
                 Ok(())

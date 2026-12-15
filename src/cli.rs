@@ -379,7 +379,7 @@ pub enum Command {
     },
     /// Show Catalog summary counts by category, albums, tags, ratings, and duplicates
     Stats,
-    /// List exact duplicate Items grouped by Content Fingerprint (uniqueHash + fileSize)
+    /// List exact duplicate Items grouped by Content Fingerprint
     Duplicates {
         /// Filter to duplicate groups with at least one Item under this Album path prefix
         #[arg(long, value_name = "PATH_PREFIX")]
