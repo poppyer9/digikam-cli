@@ -13,6 +13,7 @@
 ## Key References
 
 - [GLOSSARY.md](./GLOSSARY.md) — canonical domain language (never drift to avoided synonyms)
+- [docs/SPEC.md](./docs/SPEC.md) — v1 product & testing specification
 - [docs/DESIGN.md](./docs/DESIGN.md) — v1 architecture, CLI contract, and digiKam v17 compatibility rules
 - [docs/BACKLOG.md](./docs/BACKLOG.md) — deferred post-v1 features
 - [docs/adr/](./docs/adr/) — architectural decision records

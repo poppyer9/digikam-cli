@@ -40,6 +40,10 @@ _Avoid_: Metadata file, `.xmp` dump
 Adapting a **Catalog** for use on another machine by flushing pending writes and remapping its **Collection Roots** to the target machine's storage paths or network mounts.
 _Avoid_: Migration, export, transfer
 
+**Operation Journal**:
+An append-only external record of committed mutations to a **Catalog** and its **Items**, capturing before and after states so any change can be inspected and reversed without altering digiKam's own database structure.
+_Avoid_: Audit table, WAL log, undo stack
+
 **Split**:
 Deriving a subset **Catalog** from a parent **Catalog** by keeping or excluding selected **Collection Roots** or **Albums** while preserving relational integrity.
 _Avoid_: Slice, filter, fork

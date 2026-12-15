@@ -53,7 +53,8 @@ Global flags: `--db <path>` (or `DIGIKAM_DB`), `--json`, `--ndjson`, `--quiet`.
   - Rewrites `AlbumRoots.identifier`, `specificPath`, and `caseSensitivity` via pure CLI flags:
     - `--from <path-or-root-id> --to <target-path> --type network|local-uuid|local-path [--uuid <uuid>] [--case-sensitive true|false]`
   - Targets Linux & macOS (`networkshareid:?mountpath=...`, `volumeid:?uuid=...`, `volumeid:?path=...`).
-- `backup <dest-path>` — Create a consistent, WAL-safe point-in-time snapshot of `digikam4.db` via SQLite `VACUUM INTO` / Online Backup API (also available via `--backup` on mutating commands for instant rollback after logical/agent mistakes).
+- `backup <dest-path>` — Create a consistent, WAL-safe point-in-time snapshot of `digikam4.db` via SQLite `VACUUM INTO` / Online Backup API (also available via `--backup` on mutating commands for disaster recovery).
+- `history [--limit <n>]` / `undo [<tx-id>|--last] [--dry-run]` — Inspect and surgically reverse any committed mutation recorded in the external append-only operation journal (`<db>.oplog.jsonl`, stored alongside `digikam4.db` without altering digiKam's SQLite schema), reversing both Catalog rows and disk `move`/`rename` paths.
 - `doctor` — Validate schema version, `PRAGMA integrity_check`, WAL state, orphaned rows, broken `AlbumRoots` paths, and duplicate **Content Fingerprints**.
 
 ### Query (Read-Only)
