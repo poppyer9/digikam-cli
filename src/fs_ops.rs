@@ -117,10 +117,7 @@ impl Drop for DiskRollbackGuard {
     }
 }
 
-fn create_dir_all_tracked(
-    dir: &Path,
-    created_dirs: &mut Vec<PathBuf>,
-) -> Result<(), CliError> {
+fn create_dir_all_tracked(dir: &Path, created_dirs: &mut Vec<PathBuf>) -> Result<(), CliError> {
     if dir.exists() {
         return Ok(());
     }
@@ -250,7 +247,16 @@ fn resolve_item_location(conn: &Connection, item_id: i64) -> Result<ItemLocation
              LEFT JOIN AlbumRoots ar ON ar.id = a.albumRoot
              WHERE i.id = ?1",
             [item_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )
         .optional()?;
 
@@ -266,8 +272,8 @@ fn resolve_item_location(conn: &Connection, item_id: i64) -> Result<ItemLocation
             "Item #{item_id} has no Album (cannot locate on disk)"
         )));
     };
-    let root_str = resolve_album_root_path(ident_opt.as_deref(), spec_opt.as_deref())
-        .ok_or_else(|| {
+    let root_str =
+        resolve_album_root_path(ident_opt.as_deref(), spec_opt.as_deref()).ok_or_else(|| {
             CliError::NotFound(format!(
                 "Cannot resolve Collection Root #{album_root_id} path on disk"
             ))
@@ -371,9 +377,7 @@ fn discover_paired_sidecars(
 
     if src_media.extension().is_some() {
         let src_base = src_media.with_extension("xmp");
-        if src_base != *src_media
-            && src_base != src_dot
-            && fs::symlink_metadata(&src_base).is_ok()
+        if src_base != *src_media && src_base != src_dot && fs::symlink_metadata(&src_base).is_ok()
         {
             let dst_base = dst_media.with_extension("xmp");
             if dst_base == *dst_media || dst_base == dst_dot {
@@ -429,8 +433,7 @@ fn validate_and_build_disk_plan(
     }
 
     // Track vacated sources and check destination uniqueness/collisions.
-    let mut vacated_paths: HashSet<PathBuf> =
-        items.iter().map(|i| i.src_path.clone()).collect();
+    let mut vacated_paths: HashSet<PathBuf> = items.iter().map(|i| i.src_path.clone()).collect();
     for item in items {
         for sc in &item.sidecars {
             vacated_paths.insert(PathBuf::from(&sc.src_path));
@@ -587,7 +590,10 @@ where
     let mut occupied: HashSet<K> = pending.iter().map(&src_key).collect();
 
     while !pending.is_empty() {
-        if let Some(pos) = pending.iter().position(|item| !occupied.contains(&dst_key(item))) {
+        if let Some(pos) = pending
+            .iter()
+            .position(|item| !occupied.contains(&dst_key(item)))
+        {
             let item = pending.swap_remove(pos);
             let s = src_key(&item);
             let d = dst_key(&item);
@@ -728,9 +734,8 @@ fn read_manifest_json<T: DeserializeOwned>(
         })?
     };
 
-    let entries: Vec<T> = serde_json::from_str(&raw).map_err(|e| {
-        CliError::Usage(format!("Failed to parse {label} JSON manifest: {e}"))
-    })?;
+    let entries: Vec<T> = serde_json::from_str(&raw)
+        .map_err(|e| CliError::Usage(format!("Failed to parse {label} JSON manifest: {e}")))?;
     if entries.is_empty() {
         return Err(CliError::Usage(format!("{label} manifest cannot be empty")));
     }
@@ -969,7 +974,9 @@ pub fn mutate_rename_manifest(
     stderr: &mut dyn Write,
 ) -> Result<MutationReport, CliError> {
     let entries: Vec<RenameManifestEntry> =
-        read_manifest_json(manifest_src, stdin, "rename", |e: &RenameManifestEntry| e.id)?;
+        read_manifest_json(manifest_src, stdin, "rename", |e: &RenameManifestEntry| {
+            e.id
+        })?;
     let mut targets = Vec::with_capacity(entries.len());
     for entry in entries {
         targets.push(RenameTarget {
@@ -981,10 +988,7 @@ pub fn mutate_rename_manifest(
     mutate_rename_targets(db_path, command, &targets, opts, stderr)
 }
 
-pub(crate) fn plan_undo_fs_ops(
-    conn: &Connection,
-    ops: &[JournalOp],
-) -> Result<DiskPlan, CliError> {
+pub(crate) fn plan_undo_fs_ops(conn: &Connection, ops: &[JournalOp]) -> Result<DiskPlan, CliError> {
     let mut planned = Vec::new();
     for op in ops {
         match op {
@@ -1071,8 +1075,8 @@ pub(crate) fn plan_undo_fs_ops(
                     resolve_existing_album_id(conn, loc.album_root_id, Some(*album_id), album)?
                         .ok_or_else(|| {
                             CliError::NotFound(format!(
-                                "Cannot undo: Album '{album}' (#{album_id}) no longer exists in Catalog"
-                            ))
+                        "Cannot undo: Album '{album}' (#{album_id}) no longer exists in Catalog"
+                    ))
                         })?;
 
                 let album_dir = join_album_dir(&loc.root_path, album);
@@ -1257,13 +1261,171 @@ pub(crate) fn apply_fs_journal_ops_in_tx(
     Ok(committed)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use crate::schema::init_catalog;
+    use rusqlite::TransactionBehavior;
 
     #[test]
+    fn disk_plan_is_empty_reflects_dirs_and_renames() {
+        let mut plan = DiskPlan::default();
+        assert!(plan.is_empty());
+
+        plan.dirs_to_create.push(PathBuf::from("sub"));
+        assert!(!plan.is_empty());
+
+        plan.dirs_to_create.clear();
+        plan.renames.push(DiskRenameStep {
+            src: PathBuf::from("a"),
+            dst: PathBuf::from("b"),
+        });
+        assert!(!plan.is_empty());
+    }
+
+    #[test]
+    fn order_disk_renames_skips_existing_stage_files_and_handles_multiple_cycles() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        let pid = std::process::id();
+        // Pre-seed stage-0 on disk so next_stage_path must skip it and advance counter.
+        let occupied_stage = dir.join(format!(".digikam-cli-stage-{pid}-0"));
+        fs::write(&occupied_stage, b"leftover").unwrap();
+
+        let a = dir.join("a.png");
+        let b = dir.join("b.png");
+        let c = dir.join("c.png");
+        let d = dir.join("d.png");
+        fs::write(&a, b"A").unwrap();
+        fs::write(&b, b"B").unwrap();
+        fs::write(&c, b"C").unwrap();
+        fs::write(&d, b"D").unwrap();
+
+        let steps = vec![
+            DiskRenameStep {
+                src: a.clone(),
+                dst: b.clone(),
+            },
+            DiskRenameStep {
+                src: b.clone(),
+                dst: a.clone(),
+            },
+            DiskRenameStep {
+                src: c.clone(),
+                dst: d.clone(),
+            },
+            DiskRenameStep {
+                src: d.clone(),
+                dst: c.clone(),
+            },
+        ];
+        let ordered = order_disk_renames(steps).unwrap();
+        assert!(
+            ordered
+                .iter()
+                .all(|s| s.src != occupied_stage && s.dst != occupied_stage),
+            "must never overwrite pre-existing stage file on disk"
+        );
+        let plan = DiskPlan {
+            dirs_to_create: Vec::new(),
+            renames: ordered,
+        };
+        let mut guard = execute_disk_plan(&plan).unwrap();
+        guard.disarm();
+
+        assert_eq!(fs::read(&a).unwrap(), b"B");
+        assert_eq!(fs::read(&b).unwrap(), b"A");
+        assert_eq!(fs::read(&c).unwrap(), b"D");
+        assert_eq!(fs::read(&d).unwrap(), b"C");
+        assert_eq!(fs::read(&occupied_stage).unwrap(), b"leftover");
+    }
+
+    #[test]
+    fn apply_image_updates_topologically_skips_existing_tmp_names_in_db() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = tmp.path().join("digikam4.db");
+        init_catalog(&db, false).unwrap();
+
+        let mut conn = Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO AlbumRoots (label, status, type, identifier, specificPath, caseSensitivity)
+             VALUES ('R', 0, 1, 'volumeid:?path=/tmp', '/', 2)",
+            [],
+        )
+        .unwrap();
+        let root_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO Albums (albumRoot, relativePath) VALUES (?1, '/a')",
+            [root_id],
+        )
+        .unwrap();
+        let album_id = conn.last_insert_rowid();
+
+        conn.execute(
+            "INSERT INTO Images (album, name, status, category, fileSize, uniqueHash)
+             VALUES (?1, 'one.png', 1, 1, 10, 'h1')",
+            [album_id],
+        )
+        .unwrap();
+        let id1 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO Images (album, name, status, category, fileSize, uniqueHash)
+             VALUES (?1, 'two.png', 1, 1, 10, 'h2')",
+            [album_id],
+        )
+        .unwrap();
+        let id2 = conn.last_insert_rowid();
+
+        // Pre-seed tmp_0 collisions for both IDs so tmp_counter must skip _0 and use _1.
+        for id in [id1, id2] {
+            conn.execute(
+                "INSERT INTO Images (album, name, status, category, fileSize, uniqueHash)
+                 VALUES (?1, ?2, 1, 1, 10, 'htmp')",
+                params![album_id, format!("__digikam_cli_tmp_{id}_0")],
+            )
+            .unwrap();
+        }
+
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        apply_image_updates_topologically(
+            &tx,
+            vec![
+                PendingDbImageUpdate {
+                    item_id: id1,
+                    cur_album: album_id,
+                    cur_name: "one.png".to_string(),
+                    dst_album: album_id,
+                    dst_name: "two.png".to_string(),
+                },
+                PendingDbImageUpdate {
+                    item_id: id2,
+                    cur_album: album_id,
+                    cur_name: "two.png".to_string(),
+                    dst_album: album_id,
+                    dst_name: "one.png".to_string(),
+                },
+            ],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+
+        let name1: String = conn
+            .query_row("SELECT name FROM Images WHERE id = ?1", [id1], |r| r.get(0))
+            .unwrap();
+        let name2: String = conn
+            .query_row("SELECT name FROM Images WHERE id = ?1", [id2], |r| r.get(0))
+            .unwrap();
+        assert_eq!(name1, "two.png");
+        assert_eq!(name2, "one.png");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn execute_disk_plan_rolls_back_completed_renames_and_created_dirs_on_os_error() {
+        use std::os::unix::fs::PermissionsExt;
+
         let tmp = tempfile::TempDir::new().unwrap();
         let src1 = tmp.path().join("dir1/one.png");
         let ro_dir = tmp.path().join("dir2");
@@ -1291,7 +1453,9 @@ mod tests {
                 },
             ],
         };
-        let err = execute_disk_plan(&plan).err().expect("expected EACCES mid-batch");
+        let err = execute_disk_plan(&plan)
+            .err()
+            .expect("expected EACCES mid-batch");
         fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(err.to_string().contains("Failed to move"));
 

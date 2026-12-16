@@ -110,7 +110,14 @@ fn setup_catalog_with_three_items() -> (TempDir, PathBuf, Vec<i64>) {
     let mut b1 = minimal_png();
     b1.extend_from_slice(b"item-a");
     write_file(&p1, &b1);
-    write_xmp_sidecar(&p1, Some(2), Some(2), Some(1), Some("Initial A"), &["Places/Tokyo"]);
+    write_xmp_sidecar(
+        &p1,
+        Some(2),
+        Some(2),
+        Some(1),
+        Some("Initial A"),
+        &["Places/Tokyo"],
+    );
 
     let p2 = root.join("2026/b.png");
     let mut b2 = minimal_png();
@@ -124,7 +131,8 @@ fn setup_catalog_with_three_items() -> (TempDir, PathBuf, Vec<i64>) {
     write_xmp_sidecar(&p3, Some(5), Some(3), Some(4), None, &["People/Alice"]);
 
     let db_str = db.to_str().unwrap();
-    let (code, stdout, stderr) = run_cli(&["--db", db_str, "--json", "scan", root.to_str().unwrap()]);
+    let (code, stdout, stderr) =
+        run_cli(&["--db", db_str, "--json", "scan", root.to_str().unwrap()]);
     assert_eq!(code, 0, "scan failed: {stdout} {stderr}");
 
     let (code, stdout, stderr) = run_cli(&["--db", db_str, "--json", "query"]);
@@ -200,8 +208,9 @@ fn rate_dry_run_backup_history_and_undo_round_trip() {
     }
 
     // 2. Commit rate 4 with --backup
-    let (code, stdout, stderr) =
-        run_cli(&["--db", db_str, "--json", "rate", "4", &id1, &id2, "--backup"]);
+    let (code, stdout, stderr) = run_cli(&[
+        "--db", db_str, "--json", "rate", "4", &id1, &id2, "--backup",
+    ]);
     assert_eq!(code, 0, "rate commit failed: stderr={stderr}");
     let res: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(res["dry_run"], false);
@@ -250,7 +259,8 @@ fn rate_dry_run_backup_history_and_undo_round_trip() {
     assert_eq!(hist[0]["ops"].as_array().unwrap().len(), 2);
 
     // 4. undo --last --dry-run previews reversal without modifying DB or oplog
-    let (code, stdout, stderr) = run_cli(&["--db", db_str, "--json", "undo", "--last", "--dry-run"]);
+    let (code, stdout, stderr) =
+        run_cli(&["--db", db_str, "--json", "undo", "--last", "--dry-run"]);
     assert_eq!(code, 0, "undo --dry-run failed: stderr={stderr}");
     let undo_dry: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(undo_dry["dry_run"], true);
@@ -308,8 +318,10 @@ fn stdin_batching_atomic_rollback_and_schema_guard() {
     // 1. Piped `query --ndjson` -> `rate 1 --ids-from-stdin`
     let (code, ndjson_out, stderr) = run_cli(&["--db", db_str, "--ndjson", "query", "--unrated"]);
     assert_eq!(code, 0, "query --ndjson failed: stderr={stderr}");
-    let (code, stdout, stderr) =
-        run_cli_with_stdin(&["--db", db_str, "--json", "rate", "1", "--ids-from-stdin"], &ndjson_out);
+    let (code, stdout, stderr) = run_cli_with_stdin(
+        &["--db", db_str, "--json", "rate", "1", "--ids-from-stdin"],
+        &ndjson_out,
+    );
     assert_eq!(code, 0, "rate via ndjson stdin failed: stderr={stderr}");
     let res: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(res["changed_count"], 1);
@@ -317,16 +329,20 @@ fn stdin_batching_atomic_rollback_and_schema_guard() {
 
     // 2. JSON array of IDs via stdin
     let json_ids = format!("[{}, {}]", ids[0], ids[2]);
-    let (code, stdout, stderr) =
-        run_cli_with_stdin(&["--db", db_str, "--json", "rate", "3", "--ids-from-stdin"], &json_ids);
+    let (code, stdout, stderr) = run_cli_with_stdin(
+        &["--db", db_str, "--json", "rate", "3", "--ids-from-stdin"],
+        &json_ids,
+    );
     assert_eq!(code, 0, "rate via JSON array failed: stderr={stderr}");
     let res: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(res["changed_count"], 2);
 
     // 3. Newline-separated IDs via stdin
     let nl_ids = format!("{}\n{}\n", ids[0], ids[1]);
-    let (code, stdout, stderr) =
-        run_cli_with_stdin(&["--db", db_str, "--json", "rate", "0", "--ids-from-stdin"], &nl_ids);
+    let (code, stdout, stderr) = run_cli_with_stdin(
+        &["--db", db_str, "--json", "rate", "0", "--ids-from-stdin"],
+        &nl_ids,
+    );
     assert_eq!(code, 0, "rate via newline stdin failed: stderr={stderr}");
     let res: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(res["changed_count"], 2);
@@ -337,9 +353,11 @@ fn stdin_batching_atomic_rollback_and_schema_guard() {
 
     // 4. Mid-batch invalid ID aborts atomically (zero partial writes, zero oplog append)
     let id1_str = ids[0].to_string();
-    let (code, _out, err) =
-        run_cli(&["--db", db_str, "--json", "rate", "5", &id1_str, "999999"]);
-    assert_eq!(code, 4, "expected CONFLICT_OR_MISSING exit code 4, got {code}: {err}");
+    let (code, _out, err) = run_cli(&["--db", db_str, "--json", "rate", "5", &id1_str, "999999"]);
+    assert_eq!(
+        code, 4,
+        "expected CONFLICT_OR_MISSING exit code 4, got {code}: {err}"
+    );
     {
         let conn = Connection::open(&db).unwrap();
         let r1: Option<i64> = conn
@@ -352,7 +370,10 @@ fn stdin_batching_atomic_rollback_and_schema_guard() {
         assert_eq!(r1, Some(0), "id1 rating must remain 0 after aborted batch");
     }
     let lines_after = std::fs::read_to_string(&oplog).unwrap().lines().count();
-    assert_eq!(lines_after, lines_before, "aborted batch must not append to oplog");
+    assert_eq!(
+        lines_after, lines_before,
+        "aborted batch must not append to oplog"
+    );
 
     // 5. Invalid rating returns usage error (exit code 2)
     let (code, _out, _err) = run_cli(&["--db", db_str, "rate", "6", &id1_str]);
@@ -392,16 +413,7 @@ fn label_and_caption_mutations_replace_cleanly_and_undo_restores_exact_state() {
 
     // 1. Batch label --pick accepted --color green on id1 (pending+red) and id2 (none+none)
     let (code, stdout, stderr) = run_cli(&[
-        "--db",
-        db_str,
-        "--json",
-        "label",
-        "--pick",
-        "accepted",
-        "--color",
-        "green",
-        &id1,
-        &id2,
+        "--db", db_str, "--json", "label", "--pick", "accepted", "--color", "green", &id1, &id2,
     ]);
     assert_eq!(code, 0, "label failed: stderr={stderr}");
     let res: Value = serde_json::from_str(&stdout).unwrap();
@@ -918,8 +930,7 @@ fn caption_preserves_date_out_of_order_tag_undo_is_blocked_and_undo_of_undo_rein
     }
 
     // 3. Out-of-order tag create undo is blocked cleanly when dependent child tags/items exist
-    let (code, t_out, stderr) =
-        run_cli(&["--db", db_str, "--json", "tag", "create", "ParentTag"]);
+    let (code, t_out, stderr) = run_cli(&["--db", db_str, "--json", "tag", "create", "ParentTag"]);
     assert_eq!(code, 0, "tag create ParentTag failed: stderr={stderr}");
     let parent_tx = serde_json::from_str::<Value>(&t_out).unwrap()["tx_id"]
         .as_str()
@@ -941,11 +952,248 @@ fn caption_preserves_date_out_of_order_tag_undo_is_blocked_and_undo_of_undo_rein
     let (code, _out, err) = run_cli(&["--db", db_str, "undo", &parent_tx]);
     assert_eq!(code, 2, "expected usage error blocking cascade undo: {err}");
 
+    // Also verify a leaf tag with 0 children but >=1 tagged item blocks out-of-order undo
+    let (code, s_out, stderr) = run_cli(&["--db", db_str, "--json", "tag", "create", "SoloTag"]);
+    assert_eq!(code, 0, "tag create SoloTag failed: stderr={stderr}");
+    let solo_tx = serde_json::from_str::<Value>(&s_out).unwrap()["tx_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (code, _out, stderr) = run_cli(&["--db", db_str, "--json", "tag", "add", "SoloTag", &id1]);
+    assert_eq!(code, 0, "tag add SoloTag failed: stderr={stderr}");
+    let (code, _out, err) = run_cli(&["--db", db_str, "undo", &solo_tx]);
+    assert_eq!(
+        code, 2,
+        "expected usage error blocking TagDelete with tagged items: {err}"
+    );
+    let conn = Connection::open(&db).unwrap();
+    let solo_tagged: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM ImageTags it JOIN Tags t ON t.id = it.tagid WHERE t.name = 'SoloTag'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        solo_tagged, 1,
+        "SoloTag and its ImageTags row must remain intact"
+    );
+
     // 4. Table dry-run output formats human-readable preview (no Debug structs)
-    let (code, table_out, stderr) =
-        run_cli(&["--db", db_str, "rate", "5", &id1, "--dry-run"]);
+    let (code, table_out, stderr) = run_cli(&["--db", db_str, "rate", "5", &id1, "--dry-run"]);
     assert_eq!(code, 0, "table dry-run failed: stderr={stderr}");
     assert!(table_out.contains("DRY-RUN"), "table_out={table_out}");
-    assert!(table_out.contains("rating: 2 -> 5"), "table_out={table_out}");
+    assert!(
+        table_out.contains("rating: 2 -> 5"),
+        "table_out={table_out}"
+    );
     assert!(!table_out.contains("SetRating"), "table_out={table_out}");
+}
+
+#[test]
+fn rate_inserts_missing_image_info_and_undo_rejects_deleted_item_tag_or_root() {
+    let (_tmp, db, ids) = setup_catalog_with_three_items();
+    let db_str = db.to_str().unwrap();
+
+    // 1. Insert an Images row without any ImageInformation row, then rate it.
+    let bare_id: i64 = {
+        let conn = Connection::open(&db).unwrap();
+        let album_id: i64 = conn
+            .query_row("SELECT album FROM Images WHERE id = ?1", [ids[0]], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        conn.execute(
+            "INSERT INTO Images (album, name, status, category, fileSize, uniqueHash)
+             VALUES (?1, 'bare.png', 1, 1, 42, 'barehash')",
+            [album_id],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    };
+    let bare_str = bare_id.to_string();
+
+    let (code, _out, stderr) = run_cli(&["--db", db_str, "--json", "rate", "4", &bare_str]);
+    assert_eq!(
+        code, 0,
+        "rate on item without ImageInformation failed: {stderr}"
+    );
+    {
+        let conn = Connection::open(&db).unwrap();
+        let rating: Option<i64> = conn
+            .query_row(
+                "SELECT rating FROM ImageInformation WHERE imageid = ?1",
+                [bare_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            rating,
+            Some(4),
+            "rate must INSERT ImageInformation row when absent"
+        );
+    }
+
+    // 2. Record SetRating, SetCaption, AddTag, RemoveTag transactions on bare_id, then delete bare_id
+    let run_tx = |args: &[&str]| -> String {
+        let (code, out, err) = run_cli(args);
+        assert_eq!(code, 0, "cmd {args:?} failed: {err}");
+        serde_json::from_str::<Value>(&out).unwrap()["tx_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let rate_tx = run_tx(&["--db", db_str, "--json", "rate", "5", &bare_str]);
+    let cap_tx = run_tx(&["--db", db_str, "--json", "caption", "hello", &bare_str]);
+    let add_tag_tx = run_tx(&[
+        "--db",
+        db_str,
+        "--json",
+        "tag",
+        "add",
+        "Places/Tokyo",
+        &bare_str,
+    ]);
+    let rem_tag_tx = run_tx(&[
+        "--db",
+        db_str,
+        "--json",
+        "tag",
+        "remove",
+        "Places/Tokyo",
+        &bare_str,
+    ]);
+
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute("DELETE FROM Images WHERE id = ?1", [bare_id])
+            .unwrap();
+    }
+
+    for (label, tx) in [
+        ("SetRating", &rate_tx),
+        ("SetCaption", &cap_tx),
+        ("RemoveTag", &add_tag_tx),
+        ("AddTag", &rem_tag_tx),
+    ] {
+        let (code, _out, err) = run_cli(&["--db", db_str, "undo", tx]);
+        assert_eq!(
+            code, 4,
+            "undo {label} after deleting Item must fail with NotFound (4), got {code}: {err}"
+        );
+    }
+
+    // Verify no orphan ImageInformation or ImageTags rows were inserted for deleted bare_id
+    {
+        let conn = Connection::open(&db).unwrap();
+        let info_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM ImageInformation WHERE imageid = ?1",
+                [bare_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let tag_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM ImageTags WHERE imageid = ?1",
+                [bare_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(info_cnt, 0);
+        assert_eq!(tag_cnt, 0);
+    }
+
+    // 3. Delete a Tag row and verify undo of TagRename / TagMove / TagDelete->TagCreate / RemoveTag->AddTag fails with NotFound (4)
+    let id1_str = ids[0].to_string();
+    let tag_add_id1_tx = run_tx(&[
+        "--db",
+        db_str,
+        "--json",
+        "tag",
+        "add",
+        "TempParent/Leaf",
+        &id1_str,
+    ]);
+    let tag_rem_id1_tx = run_tx(&[
+        "--db",
+        db_str,
+        "--json",
+        "tag",
+        "remove",
+        "TempParent/Leaf",
+        &id1_str,
+    ]);
+    let tag_ren_tx = run_tx(&[
+        "--db",
+        db_str,
+        "--json",
+        "tag",
+        "rename",
+        "TempParent/Leaf",
+        "Leaf2",
+    ]);
+    let tag_move_tx = run_tx(&[
+        "--db",
+        db_str,
+        "--json",
+        "tag",
+        "move",
+        "TempParent/Leaf2",
+        "--under",
+        "Places",
+    ]);
+
+    {
+        let conn = Connection::open(&db).unwrap();
+        // Deleting TempParent cascades or delete Leaf2 directly
+        conn.execute("DELETE FROM Tags WHERE name = 'Leaf2'", [])
+            .unwrap();
+        conn.execute("DELETE FROM Tags WHERE name = 'TempParent'", [])
+            .unwrap();
+    }
+
+    for (label, tx) in [
+        ("AddTag(missing tag)", &tag_rem_id1_tx),
+        ("TagRename(missing tag)", &tag_ren_tx),
+        ("TagMove(missing tag)", &tag_move_tx),
+    ] {
+        let (code, _out, err) = run_cli(&["--db", db_str, "undo", tx]);
+        assert_eq!(
+            code, 4,
+            "undo {label} must fail with NotFound (4), got {code}: {err}"
+        );
+    }
+    // Note: tag_add_id1_tx created TempParent then Leaf then added tag; inverse starts with RemoveTag(Leaf) then TagDelete(Leaf).
+    let _ = tag_add_id1_tx;
+
+    // 4. RelocateRoot undo fails with NotFound (4) when AlbumRoots row was deleted
+    let root_id: i64 = {
+        let conn = Connection::open(&db).unwrap();
+        conn.query_row("SELECT id FROM AlbumRoots LIMIT 1", [], |r| r.get(0))
+            .unwrap()
+    };
+    let reloc_tx = run_tx(&[
+        "--db",
+        db_str,
+        "--json",
+        "relocate",
+        "--from",
+        &root_id.to_string(),
+        "--to",
+        "/mnt/moved",
+        "--type",
+        "network",
+    ]);
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute("DELETE FROM AlbumRoots WHERE id = ?1", [root_id])
+            .unwrap();
+    }
+    let (code, _out, err) = run_cli(&["--db", db_str, "undo", &reloc_tx]);
+    assert_eq!(
+        code, 4,
+        "undo RelocateRoot after deleting AlbumRoots row must fail with NotFound (4), got {code}: {err}"
+    );
 }

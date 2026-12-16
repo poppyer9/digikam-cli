@@ -37,24 +37,7 @@ pub fn resolve_oplog_path(db_path: &Path, custom_oplog: Option<&Path>) -> PathBu
     }
 }
 
-pub fn generate_tx_id() -> String {
-    let millis = Utc::now().timestamp_millis().max(0) as u64;
-    let mut rand_bytes = [0u8; 10];
-    let urandom_ok = fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut rand_bytes))
-        .is_ok();
-    if !urandom_ok {
-        let seq = TX_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id() as u64;
-        let nanos = Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64;
-        rand_bytes[..8].copy_from_slice(&(nanos ^ seq.rotate_left(17)).to_be_bytes());
-        rand_bytes[8..].copy_from_slice(&(pid as u16).to_be_bytes());
-    } else {
-        let seq = (TX_COUNTER.fetch_add(1, Ordering::Relaxed) & 0xffff) as u16;
-        let existing = u16::from_be_bytes([rand_bytes[8], rand_bytes[9]]);
-        rand_bytes[8..].copy_from_slice(&(existing ^ seq).to_be_bytes());
-    }
-
+fn encode_ulid_bytes(millis: u64, rand_bytes: [u8; 10]) -> String {
     let mut out = [b'0'; 26];
     let mut ts = millis;
     for i in (0..10).rev() {
@@ -76,6 +59,27 @@ pub fn generate_tx_id() -> String {
     }
 
     String::from_utf8(out.to_vec()).expect("ASCII Crockford base32")
+}
+
+pub fn generate_tx_id() -> String {
+    let millis = Utc::now().timestamp_millis().max(0) as u64;
+    let mut rand_bytes = [0u8; 10];
+    let urandom_ok = fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut rand_bytes))
+        .is_ok();
+    if !urandom_ok {
+        let seq = TX_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id() as u64;
+        let nanos = Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64;
+        rand_bytes[..8].copy_from_slice(&(nanos ^ seq.rotate_left(17)).to_be_bytes());
+        rand_bytes[8..].copy_from_slice(&(pid as u16).to_be_bytes());
+    } else {
+        let seq = (TX_COUNTER.fetch_add(1, Ordering::Relaxed) & 0xffff) as u16;
+        let existing = u16::from_be_bytes([rand_bytes[8], rand_bytes[9]]);
+        rand_bytes[8..].copy_from_slice(&(existing ^ seq).to_be_bytes());
+    }
+
+    encode_ulid_bytes(millis, rand_bytes)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -440,7 +444,7 @@ pub struct MutationReport {
 
 fn open_oplog_append(oplog_path: &Path) -> Result<fs::File, CliError> {
     if let Some(parent) = oplog_path.parent() {
-        if !parent.as_os_str().is_empty() && !parent.exists() {
+        if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
     }
@@ -451,8 +455,9 @@ fn open_oplog_append(oplog_path: &Path) -> Result<fs::File, CliError> {
 }
 
 fn write_journal_entry(file: &mut fs::File, entry: &JournalEntry) -> Result<(), CliError> {
-    serde_json::to_writer(&mut *file, entry)
-        .map_err(|e| CliError::Other(format!("Failed to serialize Operation Journal entry: {e}")))?;
+    serde_json::to_writer(&mut *file, entry).map_err(|e| {
+        CliError::Other(format!("Failed to serialize Operation Journal entry: {e}"))
+    })?;
     writeln!(file)?;
     file.flush()?;
     Ok(())
@@ -599,11 +604,9 @@ fn ensure_item_exists(conn: &Connection, item_id: i64) -> Result<(), CliError> {
 
 fn ensure_tag_exists(conn: &Connection, tag_id: i64) -> Result<(), CliError> {
     let exists: bool = conn
-        .query_row(
-            "SELECT COUNT(*) FROM Tags WHERE id = ?1",
-            [tag_id],
-            |r| r.get::<_, i64>(0),
-        )
+        .query_row("SELECT COUNT(*) FROM Tags WHERE id = ?1", [tag_id], |r| {
+            r.get::<_, i64>(0)
+        })
         .map(|n| n > 0)?;
     if !exists {
         return Err(CliError::NotFound(format!(
@@ -987,7 +990,9 @@ pub fn run_undo(
             .rev()
             .find(|e| e.reverted_by.is_none() && e.reverts_tx_id.is_none())
             .ok_or_else(|| {
-                CliError::NotFound("No undoable transactions found in Operation Journal".to_string())
+                CliError::NotFound(
+                    "No undoable transactions found in Operation Journal".to_string(),
+                )
             })?
     };
 
@@ -999,9 +1004,12 @@ pub fn run_undo(
     }
 
     let inverse_ops: Vec<JournalOp> = target.ops.iter().rev().map(JournalOp::inverse).collect();
-    let has_fs_ops = inverse_ops
-        .iter()
-        .any(|op| matches!(op, JournalOp::MoveItem { .. } | JournalOp::RenameItem { .. }));
+    let has_fs_ops = inverse_ops.iter().any(|op| {
+        matches!(
+            op,
+            JournalOp::MoveItem { .. } | JournalOp::RenameItem { .. }
+        )
+    });
     let preview_ops = inverse_ops.clone();
     let command = format!("undo {}", target.tx_id);
     let target_tx_id = target.tx_id.clone();
@@ -1059,6 +1067,58 @@ mod tests {
         assert!(
             matches!(err, CliError::Usage(_)),
             "expected CliError::Usage on cycle, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn encode_ulid_bytes_matches_known_ulid_vectors() {
+        assert_eq!(
+            encode_ulid_bytes(0, [0u8; 10]),
+            "00000000000000000000000000"
+        );
+        assert_eq!(
+            encode_ulid_bytes(
+                0x0195_0000_0001,
+                [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23]
+            ),
+            "01JM00000104HMASW9NF6YY093"
+        );
+    }
+
+    #[test]
+    fn generate_tx_id_has_valid_crockford_timestamp_and_unique_random_suffix() {
+        use std::collections::HashSet;
+
+        let before_ms = Utc::now().timestamp_millis().max(0) as u64;
+        let ids: Vec<String> = (0..200).map(|_| generate_tx_id()).collect();
+        let after_ms = Utc::now().timestamp_millis().max(0) as u64;
+
+        let unique: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        assert_eq!(unique.len(), 200, "generated tx IDs must be unique");
+
+        let mut suffixes = HashSet::new();
+        for id in &ids {
+            assert_eq!(id.len(), 26, "tx_id must be 26 chars: {id}");
+            let mut decoded_ts = 0u64;
+            for (idx, b) in id.bytes().enumerate() {
+                let val = CROCKFORD_BASE32
+                    .iter()
+                    .position(|&c| c == b)
+                    .unwrap_or_else(|| panic!("invalid Crockford byte {b:?} in {id}"));
+                if idx < 10 {
+                    decoded_ts = (decoded_ts << 5) | (val as u64);
+                }
+            }
+            assert!(
+                before_ms <= decoded_ts && decoded_ts <= after_ms,
+                "decoded timestamp {decoded_ts} outside [{before_ms}, {after_ms}] for {id}"
+            );
+            suffixes.insert(&id[10..]);
+        }
+        assert!(
+            suffixes.len() > 100,
+            "random suffix lacks entropy: only {} unique",
+            suffixes.len()
         );
     }
 }

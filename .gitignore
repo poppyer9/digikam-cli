@@ -9,3 +9,5 @@ lcov.info
 fuzz/artifacts/
 fuzz/corpus/
 fuzz/target/
+mutants.out/
+mutants.out.old/

@@ -64,7 +64,8 @@ fn setup_library() -> (TempDir, PathBuf, PathBuf, Vec<i64>) {
     std::fs::create_dir_all(root.join("archive")).unwrap();
 
     let db_str = db.to_str().unwrap();
-    let (code, stdout, stderr) = run_cli(&["--db", db_str, "--json", "scan", root.to_str().unwrap()]);
+    let (code, stdout, stderr) =
+        run_cli(&["--db", db_str, "--json", "scan", root.to_str().unwrap()]);
     assert_eq!(code, 0, "scan failed: {stdout} {stderr}");
 
     let (code, stdout, stderr) = run_cli(&["--db", db_str, "--json", "query"]);
@@ -110,7 +111,10 @@ fn move_to_existing_and_created_trash_album_with_dry_run_and_undo() {
     assert_eq!(dry["dry_run"], true);
     assert_eq!(dry["committed"], false);
     assert_eq!(dry["changed_count"], 2);
-    assert!(!root.join("Trash").exists(), "dry-run must not create Trash dir");
+    assert!(
+        !root.join("Trash").exists(),
+        "dry-run must not create Trash dir"
+    );
     assert!(root.join("2026/a.png").exists());
     assert!(root.join("2026/b.png").exists());
     assert!(!oplog.exists());
@@ -143,8 +147,7 @@ fn move_to_existing_and_created_trash_album_with_dry_run_and_undo() {
     assert!(root.join("2026/c.png").is_file());
 
     // Verify DB reflects /Trash album
-    let (code, qout, stderr) =
-        run_cli(&["--db", db_str, "--json", "query", "--album", "/Trash"]);
+    let (code, qout, stderr) = run_cli(&["--db", db_str, "--json", "query", "--album", "/Trash"]);
     assert_eq!(code, 0, "query /Trash failed: {stderr}");
     let trashed: Vec<Value> = serde_json::from_str(&qout).unwrap();
     assert_eq!(trashed.len(), 2);
@@ -182,6 +185,24 @@ fn move_ids_from_stdin_manifest_and_paired_xmp_sidecars() {
     let sc_b = root.join("2026/b.xmp");
     write_file(&sc_a, b"<xmp>sidecar-a</xmp>");
     write_file(&sc_b, b"<xmp>sidecar-b</xmp>");
+
+    // 0b. Table --dry-run formats MoveItem with sidecars cleanly
+    let (code, table_dry, stderr) = run_cli(&[
+        "--db",
+        db_str,
+        "move",
+        "--to",
+        "/2026/picked",
+        "--create-album",
+        "--dry-run",
+        &ids[0].to_string(),
+    ]);
+    assert_eq!(code, 0, "table move --dry-run failed: {stderr}");
+    assert!(table_dry.contains("move:"), "table_dry={table_dry}");
+    assert!(
+        table_dry.contains("(+1 sidecar(s))"),
+        "expected sidecar count in table_dry={table_dry}"
+    );
 
     // 1. move --ids-from-stdin with --to and --create-album
     let stdin_ids = format!("{}\n", ids[0]);
@@ -301,9 +322,32 @@ fn rename_single_and_manifest_chained_and_cyclic_with_sidecars_and_undo() {
     assert!(root.join("2026/a.png").is_file());
     assert!(sc_a.is_file());
 
+    // 1b. Table --dry-run on item without sidecar formats RenameItem cleanly
+    let (code, table_dry, stderr) = run_cli(&[
+        "--db",
+        db_str,
+        "rename",
+        &ids[2].to_string(),
+        "c_renamed.png",
+        "--dry-run",
+    ]);
+    assert_eq!(code, 0, "table rename --dry-run failed: {stderr}");
+    assert!(table_dry.contains("rename:"), "table_dry={table_dry}");
+    assert!(table_dry.contains("c_renamed.png"), "table_dry={table_dry}");
+    assert!(
+        !table_dry.contains("sidecar(s)"),
+        "unexpected sidecar count in table_dry={table_dry}"
+    );
+
     // 2. Single rename commit + undo
-    let (code, stdout, stderr) =
-        run_cli(&["--db", db_str, "--json", "rename", &id1_str, "a_renamed.png"]);
+    let (code, stdout, stderr) = run_cli(&[
+        "--db",
+        db_str,
+        "--json",
+        "rename",
+        &id1_str,
+        "a_renamed.png",
+    ]);
     assert_eq!(code, 0, "rename commit failed: {stderr}");
     let res1: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(res1["committed"], true);
@@ -427,14 +471,47 @@ fn preflight_rejects_collisions_missing_sources_traversal_schema_and_no_delete_c
     assert_eq!(code, 2, "delete subcommand must not exist: {err}");
 
     // 1. Path traversal / invalid filenames rejected (exit code 2)
-    for bad_album in ["../escape", "/2026/../secret", "a\\b", ""] {
+    for bad_album in [
+        "../escape",
+        "/2026/../secret",
+        "/2026//sub",
+        "/2026/.",
+        "/2026\nfoo",
+        "a\\b",
+        "",
+    ] {
         let (code, _out, _err) = run_cli(&["--db", db_str, "move", "--to", bad_album, &id1]);
         assert_eq!(code, 2, "expected usage error for album '{bad_album}'");
     }
-    for bad_name in ["../evil.png", "sub/evil.png", "a\\b.png", ".", "..", ""] {
+    for bad_name in [
+        "../evil.png",
+        "sub/evil.png",
+        "a\\b.png",
+        "bad\nname.png",
+        ".",
+        "..",
+        "",
+    ] {
         let (code, _out, _err) = run_cli(&["--db", db_str, "rename", &id1, bad_name]);
         assert_eq!(code, 2, "expected usage error for filename '{bad_name}'");
     }
+
+    // 1b. Missing manifest file returns NotFound (exit code 4), not generic IO error (1)
+    let missing_manifest = root.join("does_not_exist_manifest.json");
+    let missing_str = missing_manifest.to_str().unwrap();
+    let (code, _out, _err) = run_cli(&["--db", db_str, "move", "--manifest", missing_str]);
+    assert_eq!(code, 4, "missing move manifest must return NotFound (4)");
+    let (code, _out, _err) = run_cli(&["--db", db_str, "rename", "--manifest", missing_str]);
+    assert_eq!(code, 4, "missing rename manifest must return NotFound (4)");
+
+    // 1c. Renaming an Item with a paired <base>.xmp sidecar to a .xmp filename fails Usage (2)
+    write_file(&root.join("2026/b.xmp"), b"<xmp>b</xmp>");
+    let (code, _out, err) = run_cli(&["--db", db_str, "rename", &id2, "collision.xmp"]);
+    assert_eq!(
+        code, 2,
+        "rename colliding with paired <base>.xmp sidecar must fail with Usage (2): {err}"
+    );
+    std::fs::remove_file(root.join("2026/b.xmp")).unwrap();
 
     // 2. Missing destination album without --create-album rejected (exit code 4)
     let (code, _out, _err) = run_cli(&["--db", db_str, "move", "--to", "/NewAlbum", &id1]);
@@ -457,10 +534,12 @@ fn preflight_rejects_collisions_missing_sources_traversal_schema_and_no_delete_c
 
     // 4. Destination file collision on disk leaves first item untouched too
     write_file(&root.join("archive/b.png"), b"untracked-conflict");
-    let (code, _out, _err) =
-        run_cli(&["--db", db_str, "move", "--to", "/archive", &id1, &id2]);
+    let (code, _out, _err) = run_cli(&["--db", db_str, "move", "--to", "/archive", &id1, &id2]);
     assert_eq!(code, 4);
-    assert!(root.join("2026/a.png").is_file(), "a.png must not move on batch collision");
+    assert!(
+        root.join("2026/a.png").is_file(),
+        "a.png must not move on batch collision"
+    );
     assert!(root.join("2026/b.png").is_file());
     std::fs::remove_file(root.join("archive/b.png")).unwrap();
 
@@ -476,8 +555,7 @@ fn preflight_rejects_collisions_missing_sources_traversal_schema_and_no_delete_c
     // 6. Missing source file on disk rejected pre-flight
     std::fs::remove_file(root.join("2026/c.png")).unwrap();
     let id3 = ids[2].to_string();
-    let (code, _out, _err) =
-        run_cli(&["--db", db_str, "move", "--to", "/archive", &id1, &id3]);
+    let (code, _out, _err) = run_cli(&["--db", db_str, "move", "--to", "/archive", &id1, &id3]);
     assert_eq!(code, 4);
     assert!(root.join("2026/a.png").is_file());
 
@@ -498,8 +576,15 @@ fn preflight_rejects_collisions_missing_sources_traversal_schema_and_no_delete_c
     assert_eq!(code, 3);
     assert!(root.join("2026/a.png").is_file());
 
-    let (code, _out, stderr) =
-        run_cli(&["--db", db_str, "--force", "--json", "rename", &id1, "forced.png"]);
+    let (code, _out, stderr) = run_cli(&[
+        "--db",
+        db_str,
+        "--force",
+        "--json",
+        "rename",
+        &id1,
+        "forced.png",
+    ]);
     assert_eq!(code, 0, "rename --force failed: {stderr}");
     assert!(root.join("2026/forced.png").is_file());
     assert!(root.join("2026/forced.png.xmp").is_file());
@@ -559,7 +644,10 @@ fn mid_batch_os_and_sqlite_failures_trigger_compensating_disk_rollback() {
     std::fs::set_permissions(&dir2, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert_ne!(code, 0, "pre-flight must reject read-only source dir");
 
-    assert!(root.join("dir1/one.png").is_file(), "one.png must stay untouched");
+    assert!(
+        root.join("dir1/one.png").is_file(),
+        "one.png must stay untouched"
+    );
     assert!(root.join("dir1/one.png.xmp").is_file());
     assert!(root.join("dir2/two.png").is_file());
     assert!(!root.join("Trash").exists());
@@ -579,7 +667,10 @@ fn mid_batch_os_and_sqlite_failures_trigger_compensating_disk_rollback() {
     let (code, hout, stderr) = run_cli(&["--db", db_str, "--json", "history"]);
     assert_eq!(code, 0, "history failed: {stderr}");
     let hist: Vec<Value> = serde_json::from_str(&hout).unwrap();
-    assert!(hist.is_empty(), "aborted batches must not record journal entries");
+    assert!(
+        hist.is_empty(),
+        "aborted batches must not record journal entries"
+    );
 
     // 2. SQLite BEGIN IMMEDIATE failure after disk moves: chmod 0o444 on digikam4.db
     //    so disk moves to /NewDest succeed, then SQLite commit fails -> must roll back disk!
@@ -643,6 +734,128 @@ fn out_of_order_undo_is_blocked_when_item_moved_in_later_transaction() {
         &id1,
     ]);
     assert_eq!(code, 0, "tx2 move failed: {stderr}");
+    let (code, _out, stderr) =
+        run_cli(&["--db", db_str, "--json", "move", "--to", "/archive", &id2]);
+    assert_eq!(code, 0, "tx3 move id2 failed: {stderr}");
+    let (code, _out, stderr) = run_cli(&["--db", db_str, "--json", "rename", &id2, "a.png"]);
+    assert_eq!(code, 0, "tx4 rename id2 -> a.png failed: {stderr}");
+
+    // Out-of-order `undo <tx1_id>` must refuse instead of moving id2's /archive/a.png!
+    let (code, _out, err) = run_cli(&["--db", db_str, "--json", "undo", &tx1_id]);
+    assert_eq!(code, 2, "expected usage block for out-of-order undo: {err}");
+    assert!(root.join("Trash/a.png").is_file());
+    assert!(std::fs::read(root.join("Trash/a.png"))
+        .unwrap()
+        .ends_with(b"item-a"));
+    assert!(root.join("archive/a.png").is_file());
+    assert!(std::fs::read(root.join("archive/a.png"))
+        .unwrap()
+        .ends_with(b"item-b"));
+}
+
+#[test]
+fn shared_and_colliding_sidecars_created_albums_and_out_of_order_rename_undo() {
+    let tmp = TempDir::new().unwrap();
+    let db = tmp.path().join("digikam4.db");
+    let root = tmp.path().join("photos");
+    let db_str = db.to_str().unwrap();
+
+    let (code, _out, stderr) = run_cli(&["init", db_str]);
+    assert_eq!(code, 0, "init failed: {stderr}");
+
+    let mut b_png = minimal_png();
+    b_png.extend_from_slice(b"shot-png");
+    let mut b_jpg = minimal_png();
+    b_jpg.extend_from_slice(b"shot-jpg");
+    let mut b_other = minimal_png();
+    b_other.extend_from_slice(b"other");
+
+    write_file(&root.join("2026/shot.png"), &b_png);
+    write_file(&root.join("2026/shot.jpg"), &b_jpg);
+    write_file(&root.join("2026/shot.xmp"), b"<xmp>shared</xmp>");
+    write_file(&root.join("2026/other.png"), &b_other);
+    write_file(&root.join("2026/other.xmp"), b"<xmp>other</xmp>");
+    std::fs::create_dir_all(root.join("archive")).unwrap();
+
+    let (code, _out, stderr) = run_cli(&["--db", db_str, "--json", "scan", root.to_str().unwrap()]);
+    assert_eq!(code, 0, "scan failed: {stderr}");
+
+    let (code, qout, stderr) = run_cli(&["--db", db_str, "--json", "query"]);
+    assert_eq!(code, 0, "query failed: {stderr}");
+    let items: Vec<Value> = serde_json::from_str(&qout).unwrap();
+    let id_for = |name: &str| -> i64 {
+        items.iter().find(|i| i["name"] == name).unwrap()["id"]
+            .as_i64()
+            .unwrap()
+    };
+    let id_png = id_for("shot.png");
+    let id_jpg = id_for("shot.jpg");
+    let id_other = id_for("other.png");
+
+    // 1. Moving RAW+JPEG pair sharing shot.xmp to DIFFERENT albums is rejected at pre-flight (4)
+    let split_manifest = serde_json::json!([
+        {"id": id_png, "album": "/archive"},
+        {"id": id_jpg, "album": "/Trash"}
+    ])
+    .to_string();
+    let (code, _out, err) = run_cli_with_stdin(
+        &[
+            "--db",
+            db_str,
+            "--json",
+            "move",
+            "--manifest",
+            "-",
+            "--create-album",
+        ],
+        &split_manifest,
+    );
+    assert_eq!(code, 4, "splitting shared sidecar must fail (4): {err}");
+    assert!(root.join("2026/shot.png").is_file());
+    assert!(root.join("2026/shot.jpg").is_file());
+    assert!(root.join("2026/shot.xmp").is_file());
+
+    // 2. Moving both to the SAME existing album /archive succeeds, deduplicates shot.xmp,
+    //    and reports NO created_albums for an already-existing directory.
+    let (code, stdout, stderr) = run_cli(&[
+        "--db",
+        db_str,
+        "--json",
+        "move",
+        "--to",
+        "/archive",
+        &id_png.to_string(),
+        &id_jpg.to_string(),
+    ]);
+    assert_eq!(code, 0, "move pair to existing /archive failed: {stderr}");
+    let res_existing: Value = serde_json::from_str(&stdout).unwrap();
+    assert!(
+        res_existing.get("created_albums").is_none(),
+        "existing /archive must not appear in created_albums: {res_existing}"
+    );
+    assert!(root.join("archive/shot.png").is_file());
+    assert!(root.join("archive/shot.jpg").is_file());
+    assert!(root.join("archive/shot.xmp").is_file());
+
+    // 3. Moving other.png to a NEW album with --create-album populates created_albums
+    let (code, stdout, stderr) = run_cli(&[
+        "--db",
+        db_str,
+        "--json",
+        "move",
+        "--to",
+        "/FreshAlbum",
+        "--create-album",
+        &id_other.to_string(),
+    ]);
+    assert_eq!(code, 0, "move to /FreshAlbum failed: {stderr}");
+    let res_new: Value = serde_json::from_str(&stdout).unwrap();
+    let created = res_new["created_albums"].as_array().unwrap();
+    assert_eq!(created.len(), 1, "res_new={res_new}");
+    assert!(root.join("FreshAlbum/other.png").is_file());
+    assert!(root.join("FreshAlbum/other.xmp").is_file());
+
+    // Move other.png into /archive too, then verify two distinct sidecars targeting the same dst collide (4)
     let (code, _out, stderr) = run_cli(&[
         "--db",
         db_str,
@@ -650,19 +863,78 @@ fn out_of_order_undo_is_blocked_when_item_moved_in_later_transaction() {
         "move",
         "--to",
         "/archive",
-        &id2,
+        &id_other.to_string(),
     ]);
-    assert_eq!(code, 0, "tx3 move id2 failed: {stderr}");
-    let (code, _out, stderr) =
-        run_cli(&["--db", db_str, "--json", "rename", &id2, "a.png"]);
-    assert_eq!(code, 0, "tx4 rename id2 -> a.png failed: {stderr}");
+    assert_eq!(code, 0, "move other.png to /archive failed: {stderr}");
+    let sc_collide_manifest = serde_json::json!([
+        {"id": id_png, "name": "merged.png"},
+        {"id": id_other, "name": "merged.jpg"}
+    ])
+    .to_string();
+    let (code, _out, err) = run_cli_with_stdin(
+        &["--db", db_str, "--json", "rename", "--manifest", "-"],
+        &sc_collide_manifest,
+    );
+    assert_eq!(
+        code, 4,
+        "multiple sidecars targeting merged.xmp must collide (4): {err}"
+    );
+    assert_eq!(
+        std::fs::read(root.join("archive/shot.xmp")).unwrap(),
+        b"<xmp>shared</xmp>"
+    );
+    assert_eq!(
+        std::fs::read(root.join("archive/other.xmp")).unwrap(),
+        b"<xmp>other</xmp>"
+    );
 
-    // Out-of-order `undo <tx1_id>` must refuse instead of moving id2's /archive/a.png!
-    let (code, _out, err) = run_cli(&["--db", db_str, "--json", "undo", &tx1_id]);
-    assert_eq!(code, 2, "expected usage block for out-of-order undo: {err}");
-    assert!(root.join("Trash/a.png").is_file());
-    assert!(std::fs::read(root.join("Trash/a.png")).unwrap().ends_with(b"item-a"));
-    assert!(root.join("archive/a.png").is_file());
-    assert!(std::fs::read(root.join("archive/a.png")).unwrap().ends_with(b"item-b"));
+    // 4. Out-of-order undo of RenameItem blocked when moved to another album OR renamed again
+    let (code, r1_out, stderr) = run_cli(&[
+        "--db",
+        db_str,
+        "--json",
+        "rename",
+        &id_other.to_string(),
+        "other_v1.png",
+    ]);
+    assert_eq!(code, 0, "rename tx1 failed: {stderr}");
+    let ren_tx1 = serde_json::from_str::<Value>(&r1_out).unwrap()["tx_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Subsequent move to /FreshAlbum (same name, different album) blocks undo of ren_tx1
+    let (code, _out, stderr) = run_cli(&[
+        "--db",
+        db_str,
+        "--json",
+        "move",
+        "--to",
+        "/FreshAlbum",
+        &id_other.to_string(),
+    ]);
+    assert_eq!(code, 0, "move after rename failed: {stderr}");
+    let (code, _out, err) = run_cli(&["--db", db_str, "undo", &ren_tx1]);
+    assert_eq!(
+        code, 2,
+        "out-of-order rename undo after move must fail with Usage (2): {err}"
+    );
+
+    // Undo the move, then rename again (same album, different name) -> still blocks undo of ren_tx1
+    let (code, _out, stderr) = run_cli(&["--db", db_str, "--json", "undo", "--last"]);
+    assert_eq!(code, 0, "undo move failed: {stderr}");
+    let (code, _out, stderr) = run_cli(&[
+        "--db",
+        db_str,
+        "--json",
+        "rename",
+        &id_other.to_string(),
+        "other_v2.png",
+    ]);
+    assert_eq!(code, 0, "second rename failed: {stderr}");
+    let (code, _out, err) = run_cli(&["--db", db_str, "undo", &ren_tx1]);
+    assert_eq!(
+        code, 2,
+        "out-of-order rename undo after second rename must fail with Usage (2): {err}"
+    );
 }
-

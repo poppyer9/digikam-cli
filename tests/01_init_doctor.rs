@@ -3,7 +3,8 @@ use std::io::Cursor;
 use std::path::Path;
 use std::process::Command;
 
-use digikam_cli::schema::open_for_write;
+use digikam_cli::error::CliError;
+use digikam_cli::schema::{open_for_read, open_for_write};
 use rusqlite::Connection;
 use serde_json::Value;
 use tempfile::TempDir;
@@ -13,7 +14,12 @@ fn run_cli(args: &[&str]) -> (i32, String, String) {
     full_args.extend_from_slice(args);
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    let code = digikam_cli::run(full_args, Cursor::new(Vec::<u8>::new()), &mut stdout, &mut stderr);
+    let code = digikam_cli::run(
+        full_args,
+        Cursor::new(Vec::<u8>::new()),
+        &mut stdout,
+        &mut stderr,
+    );
     (
         code,
         String::from_utf8(stdout).expect("utf8 stdout"),
@@ -313,11 +319,8 @@ fn sqlite_triggers_maintain_tagstree_and_cascade_deletes() {
         [img_id],
     )
     .unwrap();
-    conn.execute(
-        "INSERT INTO Tags (pid, name) VALUES (0, 'KeepTag')",
-        [],
-    )
-    .unwrap();
+    conn.execute("INSERT INTO Tags (pid, name) VALUES (0, 'KeepTag')", [])
+        .unwrap();
     let keep_tag_id = conn.last_insert_rowid();
     conn.execute(
         "INSERT INTO ImageTags (imageid, tagid) VALUES (?1, ?2)",
@@ -333,7 +336,13 @@ fn sqlite_triggers_maintain_tagstree_and_cascade_deletes() {
     conn.execute("DELETE FROM AlbumRoots WHERE id = ?1", [root_id])
         .unwrap();
 
-    for table in ["Albums", "Images", "ImageInformation", "ImageMetadata", "ImageTags"] {
+    for table in [
+        "Albums",
+        "Images",
+        "ImageInformation",
+        "ImageMetadata",
+        "ImageTags",
+    ] {
         let count: i64 = conn
             .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
             .unwrap();
@@ -374,7 +383,10 @@ fn schema_guard_blocks_writes_on_non_v17_unless_forced_while_doctor_warns() {
     // Read-only `doctor` warns on stderr and still reports
     let db_str = db.to_str().unwrap();
     let (code, stdout, stderr) = run_cli(&["--db", db_str, "--json", "doctor"]);
-    assert_eq!(code, 0, "doctor should report on v18 without failing: stderr={stderr}");
+    assert_eq!(
+        code, 0,
+        "doctor should report on v18 without failing: stderr={stderr}"
+    );
     assert!(
         stderr.contains("18") && stderr.to_lowercase().contains("warning"),
         "expected warning about v18 on stderr, got: {stderr}"
@@ -383,6 +395,68 @@ fn schema_guard_blocks_writes_on_non_v17_unless_forced_while_doctor_warns() {
     assert_eq!(report["schema_version"], 18);
     assert_eq!(report["schema_ok"], false);
     assert_eq!(report["healthy"], false);
+}
+
+#[test]
+fn schema_guard_handles_missing_settings_table_and_missing_catalog_file() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Valid SQLite DB with no Settings table (not a digiKam Catalog)
+    let empty_db = tmp.path().join("empty.db");
+    {
+        let conn = Connection::open(&empty_db).unwrap();
+        conn.execute("CREATE TABLE Dummy (id INTEGER PRIMARY KEY)", [])
+            .unwrap();
+    }
+
+    let mut warn_buf = Vec::new();
+    let (_rconn, rinfo) = open_for_read(&empty_db, &mut warn_buf).unwrap();
+    assert_eq!(rinfo.db_version, None);
+    assert!(!rinfo.is_v17);
+    let warn_text = String::from_utf8(warn_buf).unwrap();
+    assert!(
+        warn_text.contains("missing"),
+        "expected missing DBVersion warning, got: {warn_text}"
+    );
+
+    let err = open_for_write(&empty_db, false).unwrap_err();
+    assert!(
+        matches!(err, CliError::SchemaMismatch { found: None, .. }),
+        "expected SchemaMismatch(found: None), got: {err:?}"
+    );
+    assert_eq!(err.exit_code(), 3);
+
+    let (_wconn, winfo) = open_for_write(&empty_db, true).unwrap();
+    assert_eq!(winfo.db_version, None);
+    assert!(!winfo.is_v17);
+
+    // 2. Nonexistent Catalog path returns NotFound (exit code 4) and never creates an empty file
+    let missing = tmp.path().join("does_not_exist.db");
+    let mut sink = std::io::sink();
+    let r_err = open_for_read(&missing, &mut sink).unwrap_err();
+    assert!(
+        matches!(r_err, CliError::NotFound(_)),
+        "expected NotFound on open_for_read, got: {r_err:?}"
+    );
+    assert_eq!(r_err.exit_code(), 4);
+
+    let w_err = open_for_write(&missing, true).unwrap_err();
+    assert!(
+        matches!(w_err, CliError::NotFound(_)),
+        "expected NotFound on open_for_write, got: {w_err:?}"
+    );
+    assert_eq!(w_err.exit_code(), 4);
+    assert!(
+        !missing.exists(),
+        "open_for_write must not create an empty DB file when Catalog is missing"
+    );
+
+    let missing_str = missing.to_str().unwrap();
+    let (code, _out, _err) = run_cli(&["--db", missing_str, "doctor"]);
+    assert_eq!(code, 4);
+    let (code, _out, _err) = run_cli(&["--db", missing_str, "--force", "rate", "3", "1"]);
+    assert_eq!(code, 4);
+    assert!(!missing.exists());
 }
 
 #[test]
@@ -421,9 +495,11 @@ fn backup_produces_self_contained_snapshot_even_with_active_wal_frames() {
         .unwrap();
     assert_eq!(integrity, "ok");
     let found: i64 = snap
-        .query_row("SELECT COUNT(*) FROM Tags WHERE name = 'InWalOnly'", [], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT COUNT(*) FROM Tags WHERE name = 'InWalOnly'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(found, 1);
 
@@ -504,7 +580,10 @@ fn doctor_reports_orphans_broken_roots_duplicates_and_corruption() {
     // Table mode
     let (code, stdout_table, stderr) = run_cli(&["--db", db_str, "doctor"]);
     assert_eq!(code, 0, "stderr={stderr}");
-    assert!(stdout_table.contains("ISSUES FOUND"), "stdout={stdout_table}");
+    assert!(
+        stdout_table.contains("ISSUES FOUND"),
+        "stdout={stdout_table}"
+    );
 
     // JSON mode
     let (code, stdout_json, stderr) = run_cli(&["--db", db_str, "--json", "doctor"]);
@@ -543,14 +622,22 @@ fn binary_entrypoint_end_to_end_round_trip() {
         .args(["init", db.to_str().unwrap()])
         .output()
         .unwrap();
-    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     let out = Command::new(bin)
         .env("DIGIKAM_DB", &db)
         .args(["doctor", "--json"])
         .output()
         .unwrap();
-    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(report["healthy"], true);
 
@@ -559,6 +646,10 @@ fn binary_entrypoint_end_to_end_round_trip() {
         .args(["backup", snap.to_str().unwrap()])
         .output()
         .unwrap();
-    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(snap.exists());
 }
