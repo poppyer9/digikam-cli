@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use exif::{Context, In, Reader, Tag, Value};
@@ -45,7 +45,10 @@ fn field_u32(exif_data: &exif::Exif, tag: Tag) -> Option<i64> {
 fn field_rational_f64(exif_data: &exif::Exif, tag: Tag) -> Option<f64> {
     let field = exif_data.get_field(tag, In::PRIMARY)?;
     match &field.value {
-        Value::Rational(vals) => vals.first().filter(|r| r.denom != 0).map(exif::Rational::to_f64),
+        Value::Rational(vals) => vals
+            .first()
+            .filter(|r| r.denom != 0)
+            .map(exif::Rational::to_f64),
         Value::SRational(vals) => vals
             .first()
             .filter(|r| r.denom != 0)
@@ -54,7 +57,12 @@ fn field_rational_f64(exif_data: &exif::Exif, tag: Tag) -> Option<f64> {
     }
 }
 
-fn field_gps_dms(exif_data: &exif::Exif, coord_tag: Tag, ref_tag: Tag, neg_ref: char) -> Option<f64> {
+fn field_gps_dms(
+    exif_data: &exif::Exif,
+    coord_tag: Tag,
+    ref_tag: Tag,
+    neg_ref: char,
+) -> Option<f64> {
     let field = exif_data.get_field(coord_tag, In::PRIMARY)?;
     let Value::Rational(vals) = &field.value else {
         return None;
@@ -148,17 +156,17 @@ fn parse_photoshop_app13(payload: &[u8], out: &mut ExtractedMetadata) {
 }
 
 /// Extracts embedded XMP (APP1) and IPTC-IIM (APP13) from JPEG segments without loading the full file.
-fn extract_jpeg_segments(path: &Path, out: &mut ExtractedMetadata) {
-    let Ok(mut file) = File::open(path) else {
+fn extract_jpeg_segments<R: Read + Seek>(reader: &mut R, out: &mut ExtractedMetadata) {
+    if reader.rewind().is_err() {
         return;
-    };
+    }
     let mut header = [0u8; 2];
-    if file.read_exact(&mut header).is_err() || header != [0xFF, 0xD8] {
+    if reader.read_exact(&mut header).is_err() || header != [0xFF, 0xD8] {
         return;
     }
     const XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
     let mut marker = [0u8; 2];
-    while file.read_exact(&mut marker).is_ok() {
+    while reader.read_exact(&mut marker).is_ok() {
         if marker[0] != 0xFF {
             break;
         }
@@ -170,7 +178,7 @@ fn extract_jpeg_segments(path: &Path, out: &mut ExtractedMetadata) {
             continue;
         }
         let mut len_buf = [0u8; 2];
-        if file.read_exact(&mut len_buf).is_err() {
+        if reader.read_exact(&mut len_buf).is_err() {
             break;
         }
         let seg_len = u16::from_be_bytes(len_buf) as usize;
@@ -180,7 +188,7 @@ fn extract_jpeg_segments(path: &Path, out: &mut ExtractedMetadata) {
         let payload_len = seg_len - 2;
         if (m == 0xE1 || m == 0xED) && payload_len <= 1024 * 1024 {
             let mut payload = vec![0u8; payload_len];
-            if file.read_exact(&mut payload).is_err() {
+            if reader.read_exact(&mut payload).is_err() {
                 break;
             }
             if m == 0xE1 && payload.starts_with(XMP_PREFIX) {
@@ -189,28 +197,23 @@ fn extract_jpeg_segments(path: &Path, out: &mut ExtractedMetadata) {
             } else if m == 0xED {
                 parse_photoshop_app13(&payload, out);
             }
-        } else {
-            let mut reader = BufReader::new(&file);
-            if std::io::copy(&mut (&mut reader).take(payload_len as u64), &mut std::io::sink())
-                .is_err()
-            {
-                break;
-            }
+        } else if reader.seek(SeekFrom::Current(payload_len as i64)).is_err() {
+            break;
         }
     }
 }
 
 /// Extracts embedded XMP from PNG `iTXt` chunk (`XML:com.adobe.xmp`).
-fn extract_png_embedded_xmp(path: &Path) -> Option<String> {
-    let mut file = File::open(path).ok()?;
+fn extract_png_embedded_xmp<R: Read + Seek>(reader: &mut R) -> Option<String> {
+    reader.rewind().ok()?;
     let mut sig = [0u8; 8];
-    file.read_exact(&mut sig).ok()?;
+    reader.read_exact(&mut sig).ok()?;
     if &sig != b"\x89PNG\r\n\x1a\n" {
         return None;
     }
     const XMP_KEY: &[u8] = b"XML:com.adobe.xmp\0";
     let mut hdr = [0u8; 8];
-    while file.read_exact(&mut hdr).is_ok() {
+    while reader.read_exact(&mut hdr).is_ok() {
         let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
         let kind = &hdr[4..8];
         if kind == b"IEND" {
@@ -218,9 +221,9 @@ fn extract_png_embedded_xmp(path: &Path) -> Option<String> {
         }
         if kind == b"iTXt" && len <= 1024 * 1024 {
             let mut data = vec![0u8; len];
-            file.read_exact(&mut data).ok()?;
+            reader.read_exact(&mut data).ok()?;
             let mut crc = [0u8; 4];
-            file.read_exact(&mut crc).ok()?;
+            reader.read_exact(&mut crc).ok()?;
             if data.starts_with(XMP_KEY) && data.len() > XMP_KEY.len() + 2 {
                 // Skip compression flag (1), compression method (1), language tag\0, translated keyword\0
                 let rest = &data[XMP_KEY.len()..];
@@ -232,30 +235,35 @@ fn extract_png_embedded_xmp(path: &Path) -> Option<String> {
                 }
             }
         } else {
-            let mut reader = BufReader::new(&file);
-            std::io::copy(&mut (&mut reader).take((len as u64) + 4), &mut std::io::sink()).ok()?;
+            reader.seek(SeekFrom::Current((len as i64) + 4)).ok()?;
         }
     }
     None
 }
 
-pub fn extract_image_metadata(path: &Path) -> (ExtractedMetadata, bool) {
+/// Extracts image dimensions, EXIF, embedded XMP, and IPTC-IIM metadata from a seekable buffered reader.
+pub fn extract_image_metadata_from_reader<R: BufRead + Seek>(
+    reader: &mut R,
+    format: Option<String>,
+    is_raw: bool,
+) -> (ExtractedMetadata, bool) {
     let mut meta = ExtractedMetadata {
-        format: detect_media_format(path, false),
+        format,
         ..Default::default()
     };
 
     let mut native_ok = false;
 
-    if let Ok(dims) = imagesize::size(path) {
-        meta.width = Some(dims.width as i64);
-        meta.height = Some(dims.height as i64);
-        native_ok = true;
+    if reader.rewind().is_ok() {
+        if let Ok(dims) = imagesize::reader_size(&mut *reader) {
+            meta.width = i64::try_from(dims.width).ok();
+            meta.height = i64::try_from(dims.height).ok();
+            native_ok = true;
+        }
     }
 
-    if let Ok(file) = File::open(path) {
-        let mut reader = BufReader::new(file);
-        if let Ok(exif_data) = Reader::new().read_from_container(&mut reader) {
+    if reader.rewind().is_ok() {
+        if let Ok(exif_data) = Reader::new().read_from_container(&mut *reader) {
             native_ok = true;
             meta.make = field_string(&exif_data, Tag::Make);
             meta.model = field_string(&exif_data, Tag::Model);
@@ -318,14 +326,132 @@ pub fn extract_image_metadata(path: &Path) -> (ExtractedMetadata, bool) {
         }
     }
 
-    extract_jpeg_segments(path, &mut meta);
-    if let Some(xml) = extract_png_embedded_xmp(path) {
+    extract_jpeg_segments(reader, &mut meta);
+    if let Some(xml) = extract_png_embedded_xmp(reader) {
         meta.overlay(parse_xmp_str(&xml));
     }
 
-    if is_raw_extension(path) {
+    if is_raw {
         native_ok = false;
     }
 
     (meta, native_ok)
+}
+
+/// Extracts image metadata from an in-memory byte slice.
+pub fn extract_image_metadata_bytes(bytes: &[u8]) -> (ExtractedMetadata, bool) {
+    let mut cursor = Cursor::new(bytes);
+    extract_image_metadata_from_reader(&mut cursor, None, false)
+}
+
+pub fn extract_image_metadata(path: &Path) -> (ExtractedMetadata, bool) {
+    let format = detect_media_format(path, false);
+    let is_raw = is_raw_extension(path);
+    let Ok(file) = File::open(path) else {
+        return (
+            ExtractedMetadata {
+                format,
+                ..Default::default()
+            },
+            false,
+        );
+    };
+    let mut reader = BufReader::new(file);
+    extract_image_metadata_from_reader(&mut reader, format, is_raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_image_metadata_bytes_handles_truncated_and_malformed_headers() {
+        for sample in [
+            &[][..],
+            &[0xFF, 0xD8][..],
+            &[0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x01][..], // seg_len < 2
+            &[0xFF, 0xD8, 0xFF, 0xE1, 0xFF, 0xFF, b'x'][..], // truncated APP1
+            &[
+                0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0xFF, 0xFF, 0xFF, 0xFF, b'i', b'T',
+                b'X', b't',
+            ][..], // huge iTXt len
+        ] {
+            let (_meta, _ok) = extract_image_metadata_bytes(sample);
+        }
+    }
+
+    #[test]
+    fn extract_image_metadata_bytes_parses_jpeg_app1_xmp_and_app13_iptc_and_png_itxt() {
+        // Minimal JPEG: SOI + APP1(XMP) + APP13(Photoshop 3.0 / 8BIM 0x0404 IPTC) + EOI
+        let mut xmp = b"http://ns.adobe.com/xap/1.0/\0".to_vec();
+        xmp.extend_from_slice(br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:xmp="http://ns.adobe.com/xap/1.0/"><rdf:Description xmp:Rating="5"/></rdf:RDF></x:xmpmeta>"#);
+        let mut iptc = Vec::new();
+        // 0x1C, record=2, dataset=25 (keyword), len=5, "alpha"
+        iptc.extend_from_slice(&[0x1C, 2, 25, 0, 5]);
+        iptc.extend_from_slice(b"alpha");
+        // 0x1C, record=2, dataset=120 (caption), len=4, "note"
+        iptc.extend_from_slice(&[0x1C, 2, 120, 0, 4]);
+        iptc.extend_from_slice(b"note");
+
+        let mut app13 = b"Photoshop 3.0\08BIM\x04\x04\x00\x00".to_vec();
+        app13.extend_from_slice(&(iptc.len() as u32).to_be_bytes());
+        app13.extend_from_slice(&iptc);
+        if app13.len() % 2 == 1 {
+            app13.push(0);
+        }
+
+        let mut jpeg = vec![0xFF, 0xD8];
+        jpeg.extend_from_slice(&[0xFF, 0xE1]);
+        jpeg.extend_from_slice(&((xmp.len() + 2) as u16).to_be_bytes());
+        jpeg.extend_from_slice(&xmp);
+        jpeg.extend_from_slice(&[0xFF, 0xED]);
+        jpeg.extend_from_slice(&((app13.len() + 2) as u16).to_be_bytes());
+        jpeg.extend_from_slice(&app13);
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+
+        let (jmeta, _) = extract_image_metadata_bytes(&jpeg);
+        assert_eq!(jmeta.rating, Some(5));
+        assert_eq!(jmeta.tag_paths, vec!["alpha"]);
+        assert_eq!(jmeta.comment.as_deref(), Some("note"));
+
+        // Minimal PNG: sig + IHDR + iTXt(XMP) + IEND
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let ihdr_data = [
+            0, 0, 0, 10, // width 10
+            0, 0, 0, 20, // height 20
+            8, 2, 0, 0, 0,
+        ];
+        png.extend_from_slice(&(ihdr_data.len() as u32).to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&ihdr_data);
+        png.extend_from_slice(&[0; 4]); // crc ignored
+
+        let mut itxt = b"XML:com.adobe.xmp\0\x00\x00\x00\x00".to_vec();
+        itxt.extend_from_slice(br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:xmp="http://ns.adobe.com/xap/1.0/"><rdf:Description xmp:Rating="3"/></rdf:RDF></x:xmpmeta>"#);
+        png.extend_from_slice(&(itxt.len() as u32).to_be_bytes());
+        png.extend_from_slice(b"iTXt");
+        png.extend_from_slice(&itxt);
+        png.extend_from_slice(&[0; 4]);
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(b"IEND");
+        png.extend_from_slice(&[0; 4]);
+
+        let (pmeta, pok) = extract_image_metadata_bytes(&png);
+        assert!(pok);
+        assert_eq!(pmeta.width, Some(10));
+        assert_eq!(pmeta.height, Some(20));
+        assert_eq!(pmeta.rating, Some(3));
+    }
+
+    #[test]
+    fn extract_image_metadata_bytes_resists_malformed_app13_lengths() {
+        let mut app13 = b"Photoshop 3.0\08BIM\x04\x04\xff".to_vec();
+        app13.extend(std::iter::repeat_n(b'A', 255));
+        app13.extend_from_slice(&u32::MAX.to_be_bytes());
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xED];
+        jpeg.extend_from_slice(&((app13.len() + 2) as u16).to_be_bytes());
+        jpeg.extend_from_slice(&app13);
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        let (_meta, _ok) = extract_image_metadata_bytes(&jpeg);
+    }
 }

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -23,9 +24,19 @@ pub fn parse_xmp_file(path: &Path) -> Result<ExtractedMetadata, CliError> {
     Ok(parse_xmp_str(&xml))
 }
 
+/// Parses raw XMP sidecar bytes (decoding non-UTF-8 sequences lossily, matching embedded XMP).
+pub fn parse_xmp_bytes(bytes: &[u8]) -> ExtractedMetadata {
+    let xml = String::from_utf8_lossy(bytes);
+    parse_xmp_str(&xml)
+}
+
 pub fn clean_tag_path(raw: &str) -> Option<String> {
     let mut s = raw.trim().replace('|', "/");
-    for pat in ["_Digikam_root_tag_/", "/_Digikam_root_tag_", "_Digikam_root_tag_"] {
+    for pat in [
+        "_Digikam_root_tag_/",
+        "/_Digikam_root_tag_",
+        "_Digikam_root_tag_",
+    ] {
         if s.contains(pat) {
             s = s.replace(pat, "");
         }
@@ -55,15 +66,22 @@ fn parse_xmp_gps_coord(raw: &str) -> Option<f64> {
         (s, 1.0)
     };
     if let Ok(decimal) = body.trim().parse::<f64>() {
-        return Some(decimal * sign);
+        let coord = decimal * sign;
+        return coord.is_finite().then_some(coord);
     }
     let parts: Vec<f64> = body
         .split(',')
-        .filter_map(|p| p.trim().parse::<f64>().ok())
+        .filter_map(|p| p.trim().parse::<f64>().ok().filter(|v| v.is_finite()))
         .collect();
     match parts.as_slice() {
-        [d, m] => Some((d + m / 60.0) * sign),
-        [d, m, sec] => Some((d + m / 60.0 + sec / 3600.0) * sign),
+        [d, m] => {
+            let coord = (d + m / 60.0) * sign;
+            coord.is_finite().then_some(coord)
+        }
+        [d, m, sec] => {
+            let coord = (d + m / 60.0 + sec / 3600.0) * sign;
+            coord.is_finite().then_some(coord)
+        }
         _ => None,
     }
 }
@@ -85,16 +103,25 @@ fn extract_alt_or_text(node: roxmltree::Node<'_, '_>) -> Option<String> {
             }
         }
     }
-    first_li.or_else(|| node.text().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string))
+    first_li.or_else(|| {
+        node.text()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+    })
 }
 
-fn collect_list_items(node: roxmltree::Node<'_, '_>, out: &mut Vec<String>) {
+fn collect_list_items(
+    node: roxmltree::Node<'_, '_>,
+    out: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
     let mut found_li = false;
     for desc in node.descendants() {
         if desc.tag_name().name() == "li" {
             found_li = true;
             if let Some(txt) = desc.text().and_then(clean_tag_path) {
-                if !out.contains(&txt) {
+                if seen.insert(txt.clone()) {
                     out.push(txt);
                 }
             }
@@ -102,7 +129,7 @@ fn collect_list_items(node: roxmltree::Node<'_, '_>, out: &mut Vec<String>) {
     }
     if !found_li {
         if let Some(txt) = node.text().and_then(clean_tag_path) {
-            if !out.contains(&txt) {
+            if seen.insert(txt.clone()) {
                 out.push(txt);
             }
         }
@@ -169,39 +196,212 @@ fn apply_xmp_scalar(out: &mut ExtractedMetadata, name: &str, raw_val: &str) {
     }
 }
 
-pub fn parse_xmp_str(xml: &str) -> ExtractedMetadata {
-    let mut out = ExtractedMetadata::default();
-    let Ok(doc) = roxmltree::Document::parse(xml) else {
-        return out;
-    };
+const MAX_XMP_DEPTH: usize = 256;
+const MAX_XMP_NODES: u32 = 50_000;
 
-    for node in doc.descendants().filter(|n| n.is_element()) {
-        for attr in node.attributes() {
-            apply_xmp_scalar(&mut out, attr.name(), attr.value());
+/// Fast upper-bound check on XML element nesting depth before invoking `roxmltree`,
+/// which parses elements recursively on the call stack and would overflow on deep nesting.
+fn exceeds_max_xml_depth(xml: &str, max_depth: usize) -> bool {
+    let bytes = xml.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<!--") {
+            match xml[i + 4..].find("-->") {
+                Some(end) => i += 4 + end + 3,
+                None => return false,
+            }
+            continue;
+        }
+        if bytes[i..].starts_with(b"<![CDATA[") {
+            match xml[i + 9..].find("]]>") {
+                Some(end) => i += 9 + end + 3,
+                None => return false,
+            }
+            continue;
+        }
+        if bytes[i..].starts_with(b"<?") {
+            match xml[i + 2..].find("?>") {
+                Some(end) => i += 2 + end + 2,
+                None => return false,
+            }
+            continue;
+        }
+        if bytes[i..].starts_with(b"<!") {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'>' {
+                i += 1;
+            }
+            i = i.saturating_add(1);
+            continue;
+        }
+        if bytes[i..].starts_with(b"</") {
+            depth = depth.saturating_sub(1);
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'>' {
+                i += 1;
+            }
+            i = i.saturating_add(1);
+            continue;
         }
 
-        let name = node.tag_name().name();
-        match name {
-            "TagsList" | "hierarchicalSubject" | "subject" => {
-                collect_list_items(node, &mut out.tag_paths);
-            }
-            "description" => {
-                if let Some(text) = extract_alt_or_text(node) {
-                    out.comment = Some(text);
+        // Opening element `<name ...>` or self-closing `<name .../>`
+        i += 1;
+        let mut quote: Option<u8> = None;
+        let mut last_non_ws = b'<';
+        let mut closed = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
                 }
+            } else if b == b'"' || b == b'\'' {
+                quote = Some(b);
+                last_non_ws = b;
+            } else if b == b'>' {
+                closed = true;
+                i += 1;
+                break;
+            } else if !b.is_ascii_whitespace() {
+                last_non_ws = b;
             }
-            "title" => {
-                if let Some(text) = extract_alt_or_text(node) {
-                    out.title = Some(text);
-                }
-            }
-            _ => {
-                if let Some(text) = node.text() {
-                    apply_xmp_scalar(&mut out, name, text);
-                }
+            i += 1;
+        }
+        if !closed {
+            return false;
+        }
+        if last_non_ws != b'/' {
+            depth += 1;
+            if depth > max_depth {
+                return true;
             }
         }
     }
+    false
+}
+
+pub fn parse_xmp_str(xml: &str) -> ExtractedMetadata {
+    let mut out = ExtractedMetadata::default();
+    if exceeds_max_xml_depth(xml, MAX_XMP_DEPTH) {
+        return out;
+    }
+    let opts = roxmltree::ParsingOptions {
+        allow_dtd: false,
+        nodes_limit: MAX_XMP_NODES,
+    };
+    let Ok(doc) = roxmltree::Document::parse_with_options(xml, opts) else {
+        return out;
+    };
+
+    let mut seen_tags = HashSet::new();
+    let mut current = doc.root().first_child();
+    while let Some(node) = current {
+        let mut descend = true;
+        if node.is_element() {
+            for attr in node.attributes() {
+                apply_xmp_scalar(&mut out, attr.name(), attr.value());
+            }
+
+            let name = node.tag_name().name();
+            match name {
+                "TagsList" | "hierarchicalSubject" | "subject" => {
+                    collect_list_items(node, &mut out.tag_paths, &mut seen_tags);
+                    descend = false;
+                }
+                "description" => {
+                    if let Some(text) = extract_alt_or_text(node) {
+                        out.comment = Some(text);
+                    }
+                    descend = false;
+                }
+                "title" => {
+                    if let Some(text) = extract_alt_or_text(node) {
+                        out.title = Some(text);
+                    }
+                    descend = false;
+                }
+                _ => {
+                    if let Some(text) = node.text() {
+                        apply_xmp_scalar(&mut out, name, text);
+                    }
+                }
+            }
+        }
+
+        if descend {
+            if let Some(child) = node.first_child() {
+                current = Some(child);
+                continue;
+            }
+        }
+        let mut cursor = Some(node);
+        current = loop {
+            let Some(c) = cursor else {
+                break None;
+            };
+            if let Some(sib) = c.next_sibling() {
+                break Some(sib);
+            }
+            cursor = c.parent();
+        };
+    }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_xmp_bytes_handles_valid_truncated_and_invalid_utf8() {
+        let empty = parse_xmp_bytes(b"");
+        assert!(empty.rating.is_none());
+        assert!(empty.tag_paths.is_empty());
+
+        let invalid_utf8 = parse_xmp_bytes(b"\xff\xfe<x:xmpmeta><Rating>5</Rating>");
+        assert!(invalid_utf8.rating.is_none());
+
+        let valid = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+            <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+                     xmlns:dc="http://purl.org/dc/elements/1.1/"
+                     xmlns:digiKam="http://www.digikam.org/ns/1.0/"
+                     xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+                     xmlns:exif="http://ns.adobe.com/exif/1.0/">
+                <rdf:Description xmp:Rating="4" digiKam:PickLabel="2" digiKam:ColorLabel="5" exif:GPSLatitude="inf" exif:GPSLongitude="NaN">
+                    <dc:description><rdf:Alt><rdf:li xml:lang="x-default">Hello</rdf:li></rdf:Alt></dc:description>
+                    <digiKam:TagsList><rdf:Seq><rdf:li>Places/Tokyo</rdf:li></rdf:Seq></digiKam:TagsList>
+                </rdf:Description>
+            </rdf:RDF>
+        </x:xmpmeta>"#;
+        let meta = parse_xmp_bytes(valid);
+        assert_eq!(meta.rating, Some(4));
+        assert_eq!(meta.pick_label, Some(2));
+        assert_eq!(meta.color_label, Some(5));
+        assert_eq!(meta.comment.as_deref(), Some("Hello"));
+        assert_eq!(meta.tag_paths, vec!["Places/Tokyo"]);
+        assert!(meta.latitude_number.is_none());
+        assert!(meta.longitude_number.is_none());
+    }
+
+    #[test]
+    fn parse_xmp_handles_deeply_nested_xml_without_overflow_or_quadratic_hang() {
+        let depth = 1500;
+        let mut xml = String::with_capacity(depth * 30);
+        for _ in 0..depth {
+            xml.push_str("<description>");
+        }
+        xml.push_str("leaf");
+        for _ in 0..depth {
+            xml.push_str("</description>");
+        }
+        let meta = parse_xmp_bytes(xml.as_bytes());
+        // Should finish rapidly without stack overflow or quadratic hang
+        assert!(meta.rating.is_none());
+    }
 }
