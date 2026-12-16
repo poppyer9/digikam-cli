@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    name: Format Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --check
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --all-targets -- -D warnings
+
+  test:
+    name: Test Suite & Expanded Proptest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test
+      - name: Expanded property-based suite (500 cases)
+        env:
+          PROPTEST_CASES: 500
+        run: >
+          cargo test
+          --test prop_fs_ops_and_undo
+          --test prop_oplog
+          --test prop_relocate_paths
+          --test prop_parsers
+
+  audit:
+    name: Supply-Chain Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  release-musl:
+    name: Static musl Release Build
+    runs-on: ubuntu-latest
+    needs: [fmt, clippy, test]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: musl-release
+      - name: Install musl-tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build static release binary
+        run: cargo build --release --target x86_64-unknown-linux-musl
+      - name: Verify static linking and smoke-test binary
+        run: |
+          BIN="target/x86_64-unknown-linux-musl/release/digikam-cli"
+          ls -lh "$BIN"
+          LDD_OUT=$(ldd "$BIN" 2>&1 || true)
+          echo "$LDD_OUT"
+          echo "$LDD_OUT" | grep -qE "not a dynamic executable|statically linked"
+          "$BIN" --version

@@ -2,7 +2,7 @@
 
 Headless Rust CLI for digiKam's Core Database (`digikam4.db`) — fast low-RAM NAS indexing, cross-device relocation, and agent-friendly JSON photo management.
 
-> **Status:** Design complete; ready for implementation.
+> **Status:** v1 implemented and production-hardened (`digikam4.db` schema v17); CI enforces `fmt`, `clippy`, unit/integration/property tests, `cargo-audit`, and static `x86_64-unknown-linux-musl` release builds (see [docs/TESTING.md](./docs/TESTING.md) and [CONTRIBUTING.md](./CONTRIBUTING.md)).
 
 ## Docs
 
