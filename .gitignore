@@ -3,4 +3,6 @@
 *.db
 *.db-wal
 *.db-shm
+lcov.info
+.worktrees/
 .DS_Store
