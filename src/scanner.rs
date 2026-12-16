@@ -64,13 +64,7 @@ const VIDEO_EXTENSIONS: &[&str] = &[
     "m4v", "m2v", "mkv", "webm", "mng", "m2ts", "mxf", "ts",
 ];
 
-const ALWAYS_IGNORED_NAMES: &[&str] = &[
-    ".dtrash",
-    "@eaDir",
-    ".@__thumb",
-    ".DS_Store",
-    "Thumbs.db",
-];
+const ALWAYS_IGNORED_NAMES: &[&str] = &[".dtrash", "@eaDir", ".@__thumb", ".DS_Store", "Thumbs.db"];
 
 #[derive(Debug, Clone)]
 pub struct ScanOptions {
@@ -221,7 +215,8 @@ fn relative_album_path(root: &Path, dir_path: &Path) -> String {
 }
 
 fn find_or_create_album_root(conn: &Connection, canon_root: &Path) -> Result<i64, CliError> {
-    let mut stmt = conn.prepare("SELECT id, identifier, specificPath FROM AlbumRoots ORDER BY id")?;
+    let mut stmt =
+        conn.prepare("SELECT id, identifier, specificPath FROM AlbumRoots ORDER BY id")?;
     let rows = stmt.query_map([], |row| {
         Ok((
             row.get::<_, i64>(0)?,
@@ -233,7 +228,8 @@ fn find_or_create_album_root(conn: &Connection, canon_root: &Path) -> Result<i64
     for row in rows {
         let (id, identifier, specific_path) = row?;
         if let Some(resolved) =
-            resolve_album_root_path(identifier.as_deref(), specific_path.as_deref()).map(PathBuf::from)
+            resolve_album_root_path(identifier.as_deref(), specific_path.as_deref())
+                .map(PathBuf::from)
         {
             let matches = fs::canonicalize(&resolved)
                 .map(|c| c == canon_root)
@@ -429,7 +425,10 @@ fn persist_item_metadata(
             "ImageComments",
             "ImageTags",
         ] {
-            conn.execute(&format!("DELETE FROM {table} WHERE imageid = ?1"), [image_id])?;
+            conn.execute(
+                &format!("DELETE FROM {table} WHERE imageid = ?1"),
+                [image_id],
+            )?;
         }
     }
 

@@ -53,8 +53,7 @@ pub fn run_backup(
     conn.execute("VACUUM INTO ?1", [dest_str])?;
 
     let snap_conn = Connection::open_with_flags(dest_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let integrity: String =
-        snap_conn.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+    let integrity: String = snap_conn.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
     let integrity_ok = integrity.eq_ignore_ascii_case("ok");
     if !integrity_ok {
         return Err(CliError::IntegrityFailed(format!(

@@ -233,19 +233,40 @@ impl From<CliRelocateType> for crate::relocate::RelocateType {
 )]
 pub struct Cli {
     /// Path to digiKam Core Database (digikam4.db)
-    #[arg(long, global = true, env = "DIGIKAM_DB", value_name = "PATH", help_heading = "Global Options")]
+    #[arg(
+        long,
+        global = true,
+        env = "DIGIKAM_DB",
+        value_name = "PATH",
+        help_heading = "Global Options"
+    )]
     pub db: Option<PathBuf>,
 
     /// Path to external Operation Journal (defaults to <db>.oplog.jsonl)
-    #[arg(long, global = true, value_name = "PATH", help_heading = "Global Options")]
+    #[arg(
+        long,
+        global = true,
+        value_name = "PATH",
+        help_heading = "Global Options"
+    )]
     pub oplog: Option<PathBuf>,
 
     /// Emit structured JSON output
-    #[arg(long, global = true, conflicts_with = "ndjson", help_heading = "Global Options")]
+    #[arg(
+        long,
+        global = true,
+        conflicts_with = "ndjson",
+        help_heading = "Global Options"
+    )]
     pub json: bool,
 
     /// Emit newline-delimited JSON output
-    #[arg(long, global = true, conflicts_with = "json", help_heading = "Global Options")]
+    #[arg(
+        long,
+        global = true,
+        conflicts_with = "json",
+        help_heading = "Global Options"
+    )]
     pub ndjson: bool,
 
     /// Suppress non-error stdout output
@@ -398,7 +419,9 @@ pub enum Command {
         offset: Option<usize>,
     },
     /// Query and filter Catalog Items
-    #[command(after_help = "Examples:\n  digikam-cli query --album /2026/inbox --untagged --count\n  digikam-cli query --tag Places/Japan --fields id,full_path,rating --json\n  digikam-cli query --album /2026/inbox --untagged --ndjson | digikam-cli tag add Inbox/NeedsReview --ids-from-stdin --dry-run")]
+    #[command(
+        after_help = "Examples:\n  digikam-cli query --album /2026/inbox --untagged --count\n  digikam-cli query --tag Places/Japan --fields id,full_path,rating --json\n  digikam-cli query --album /2026/inbox --untagged --ndjson | digikam-cli tag add Inbox/NeedsReview --ids-from-stdin --dry-run"
+    )]
     Query {
         /// Filter by Album path prefix (e.g. /2026 or /2026/tokyo)
         #[arg(long, value_name = "PATH_PREFIX")]
@@ -528,7 +551,9 @@ pub enum Command {
         mutation: MutationFlags,
     },
     /// Move one or more Items (and paired .xmp Sidecars) to another Album on disk and in Catalog
-    #[command(after_help = "Notes:\n  --to <ALBUM_PATH> resolves relative to each Item's own Collection Root (never moves across roots).\n\nExamples:\n  digikam-cli move --to /Trash --create-album --dry-run 101 102\n  digikam-cli query --album /2026/inbox --ids-only | digikam-cli move --to /2026/archive --create-album --ids-from-stdin --dry-run")]
+    #[command(
+        after_help = "Notes:\n  --to <ALBUM_PATH> resolves relative to each Item's own Collection Root (never moves across roots).\n\nExamples:\n  digikam-cli move --to /Trash --create-album --dry-run 101 102\n  digikam-cli query --album /2026/inbox --ids-only | digikam-cli move --to /2026/archive --create-album --ids-from-stdin --dry-run"
+    )]
     Move {
         /// Destination Album path (e.g. /2025/tokyo or /Trash)
         #[arg(long, value_name = "ALBUM_PATH", conflicts_with = "manifest")]
@@ -610,7 +635,9 @@ pub enum TagCommand {
         mutation: MutationFlags,
     },
     /// Attach a Tag to one or more Items (auto-creating missing Tags in the path)
-    #[command(after_help = "Examples:\n  digikam-cli tag add Places/Japan/Tokyo --dry-run 101 102\n  digikam-cli query --album /2026/inbox --untagged --ndjson | digikam-cli tag add Inbox/NeedsReview --ids-from-stdin --dry-run")]
+    #[command(
+        after_help = "Examples:\n  digikam-cli tag add Places/Japan/Tokyo --dry-run 101 102\n  digikam-cli query --album /2026/inbox --untagged --ndjson | digikam-cli tag add Inbox/NeedsReview --ids-from-stdin --dry-run"
+    )]
     Add {
         /// Hierarchical Tag path (e.g. Places/Japan/Tokyo)
         #[arg(value_name = "TAG_PATH")]

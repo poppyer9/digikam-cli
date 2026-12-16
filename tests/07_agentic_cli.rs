@@ -9,7 +9,12 @@ fn run_cli(args: &[&str]) -> (i32, String, String) {
     full_args.extend_from_slice(args);
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    let code = digikam_cli::run(full_args, Cursor::new(Vec::<u8>::new()), &mut stdout, &mut stderr);
+    let code = digikam_cli::run(
+        full_args,
+        Cursor::new(Vec::<u8>::new()),
+        &mut stdout,
+        &mut stderr,
+    );
     (
         code,
         String::from_utf8(stdout).expect("utf8 stdout"),
@@ -51,11 +56,18 @@ fn setup_multi_root_catalog() -> (TempDir, std::path::PathBuf) {
 
     let db_s = db.to_str().unwrap();
     assert_eq!(run_cli(&["init", db_s]).0, 0);
-    assert_eq!(run_cli(&["--db", db_s, "scan", r1.to_str().unwrap(), "--no-exiftool"]).0, 0);
-    assert_eq!(run_cli(&["--db", db_s, "scan", r2.to_str().unwrap(), "--no-exiftool"]).0, 0);
+    assert_eq!(
+        run_cli(&["--db", db_s, "scan", r1.to_str().unwrap(), "--no-exiftool"]).0,
+        0
+    );
+    assert_eq!(
+        run_cli(&["--db", db_s, "scan", r2.to_str().unwrap(), "--no-exiftool"]).0,
+        0
+    );
 
     // Look up Tokyo item IDs deterministically regardless of filesystem readdir order
-    let (code, tokyo_json, _) = run_cli(&["--db", db_s, "query", "--album", "/2025/tokyo", "--json"]);
+    let (code, tokyo_json, _) =
+        run_cli(&["--db", db_s, "query", "--album", "/2025/tokyo", "--json"]);
     assert_eq!(code, 0);
     let tokyo_items: Vec<Value> = serde_json::from_str(&tokyo_json).unwrap();
     let img1_id = tokyo_items
@@ -74,11 +86,23 @@ fn setup_multi_root_catalog() -> (TempDir, std::path::PathBuf) {
         .to_string();
 
     assert_eq!(
-        run_cli(&["--db", db_s, "tag", "add", "Places/Japan/Tokyo", &img1_id, &img2_id]).0,
+        run_cli(&[
+            "--db",
+            db_s,
+            "tag",
+            "add",
+            "Places/Japan/Tokyo",
+            &img1_id,
+            &img2_id
+        ])
+        .0,
         0
     );
     assert_eq!(run_cli(&["--db", db_s, "rate", "5", &img1_id]).0, 0);
-    assert_eq!(run_cli(&["--db", db_s, "label", "--pick", "accepted", &img1_id]).0, 0);
+    assert_eq!(
+        run_cli(&["--db", db_s, "label", "--pick", "accepted", &img1_id]).0,
+        0
+    );
 
     (tmp, db)
 }
@@ -110,8 +134,16 @@ fn duplicates_command_groups_items_paginates_by_group_and_streams_ndjson() {
     }
 
     // 2. --limit / --offset paginate by GROUP (never slicing a group in half)
-    let (code, stdout, stderr) =
-        run_cli(&["--db", db_s, "duplicates", "--limit", "1", "--offset", "1", "--json"]);
+    let (code, stdout, stderr) = run_cli(&[
+        "--db",
+        db_s,
+        "duplicates",
+        "--limit",
+        "1",
+        "--offset",
+        "1",
+        "--json",
+    ]);
     assert_eq!(code, 0, "stderr: {stderr}");
     let page: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(page["group_count"], 1);
@@ -127,16 +159,30 @@ fn duplicates_command_groups_items_paginates_by_group_and_streams_ndjson() {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     assert_eq!(lines.len(), 3);
-    assert!(lines.iter().all(|g| g["items"].as_array().unwrap().len() == 2));
+    assert!(lines
+        .iter()
+        .all(|g| g["items"].as_array().unwrap().len() == 2));
 
     // 4. Human output shows group headers with hash/size and root+path per member
     let (code, stdout, stderr) = run_cli(&["--db", db_s, "duplicates"]);
     assert_eq!(code, 0, "stderr: {stderr}");
-    assert!(stdout.contains("Group 1"), "expected group header in: {stdout}");
+    assert!(
+        stdout.contains("Group 1"),
+        "expected group header in: {stdout}"
+    );
     assert!(stdout.contains("Group 3"), "expected 3 groups in: {stdout}");
-    assert!(stdout.contains("hash="), "expected hash in header: {stdout}");
-    assert!(stdout.contains("photos_main") && stdout.contains("photos_backup"), "expected root labels: {stdout}");
-    assert!(stdout.contains("tokyo_fav.jpg"), "expected renamed duplicate member: {stdout}");
+    assert!(
+        stdout.contains("hash="),
+        "expected hash in header: {stdout}"
+    );
+    assert!(
+        stdout.contains("photos_main") && stdout.contains("photos_backup"),
+        "expected root labels: {stdout}"
+    );
+    assert!(
+        stdout.contains("tokyo_fav.jpg"),
+        "expected renamed duplicate member: {stdout}"
+    );
 }
 
 #[test]
@@ -156,12 +202,27 @@ fn query_supports_count_ids_only_fields_and_compact_json() {
     assert_eq!(v["count"], 5);
 
     // 2. --ids-only returns compact IDs in table, JSON array, and NDJSON
-    let (code, stdout, stderr) = run_cli(&["--db", db_s, "query", "--tag", "Places/Japan/Tokyo", "--ids-only", "--json"]);
+    let (code, stdout, stderr) = run_cli(&[
+        "--db",
+        db_s,
+        "query",
+        "--tag",
+        "Places/Japan/Tokyo",
+        "--ids-only",
+        "--json",
+    ]);
     assert_eq!(code, 0, "stderr: {stderr}");
     let ids: Vec<i64> = serde_json::from_str(&stdout).unwrap();
     assert_eq!(ids.len(), 2);
 
-    let (code, stdout, stderr) = run_cli(&["--db", db_s, "query", "--tag", "Places/Japan/Tokyo", "--ids-only"]);
+    let (code, stdout, stderr) = run_cli(&[
+        "--db",
+        db_s,
+        "query",
+        "--tag",
+        "Places/Japan/Tokyo",
+        "--ids-only",
+    ]);
     assert_eq!(code, 0, "stderr: {stderr}");
     let lines: Vec<i64> = stdout.lines().map(|l| l.parse().unwrap()).collect();
     assert_eq!(lines, ids);
@@ -193,7 +254,8 @@ fn query_supports_count_ids_only_fields_and_compact_json() {
     assert!(!img1.contains_key("unique_hash"));
 
     // Invalid --fields fails with exit 2 and lists valid fields
-    let (code, _stdout, stderr) = run_cli(&["--db", db_s, "query", "--fields", "id,bogus_col", "--json"]);
+    let (code, _stdout, stderr) =
+        run_cli(&["--db", db_s, "query", "--fields", "id,bogus_col", "--json"]);
     assert_eq!(code, 2);
     assert!(stderr.contains("bogus_col"));
 
@@ -202,9 +264,18 @@ fn query_supports_count_ids_only_fields_and_compact_json() {
     assert_eq!(code, 0, "stderr: {stderr}");
     let items: Vec<Value> = serde_json::from_str(&stdout).unwrap();
     let obj = items[0].as_object().unwrap();
-    assert!(!obj.contains_key("latitude"), "null latitude should be omitted: {obj:?}");
-    assert!(!obj.contains_key("longitude"), "null longitude should be omitted: {obj:?}");
-    assert!(!obj.contains_key("make"), "null make should be omitted: {obj:?}");
+    assert!(
+        !obj.contains_key("latitude"),
+        "null latitude should be omitted: {obj:?}"
+    );
+    assert!(
+        !obj.contains_key("longitude"),
+        "null longitude should be omitted: {obj:?}"
+    );
+    assert!(
+        !obj.contains_key("make"),
+        "null make should be omitted: {obj:?}"
+    );
 }
 
 #[test]
@@ -212,14 +283,26 @@ fn help_groups_global_options_includes_examples_and_errors_are_structured() {
     // 1. Subcommand --help separates Global Options from subcommand options and shows Examples
     let (code, stdout, _stderr) = run_cli(&["query", "--help"]);
     assert_eq!(code, 0);
-    assert!(stdout.contains("Global Options:"), "missing Global Options heading:\n{stdout}");
-    assert!(stdout.contains("Examples:"), "missing Examples in query --help:\n{stdout}");
+    assert!(
+        stdout.contains("Global Options:"),
+        "missing Global Options heading:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("Examples:"),
+        "missing Examples in query --help:\n{stdout}"
+    );
     let opts_pos = stdout.find("Options:").unwrap();
     let global_pos = stdout.find("Global Options:").unwrap();
     let album_pos = stdout.find("--album").unwrap();
     let db_pos = stdout.find("--db").unwrap();
-    assert!(album_pos > opts_pos && album_pos < global_pos, "subcommand flag should be under Options");
-    assert!(db_pos > global_pos, "global flag --db should be under Global Options");
+    assert!(
+        album_pos > opts_pos && album_pos < global_pos,
+        "subcommand flag should be under Options"
+    );
+    assert!(
+        db_pos > global_pos,
+        "global flag --db should be under Global Options"
+    );
 
     let (code, stdout, _stderr) = run_cli(&["move", "--help"]);
     assert_eq!(code, 0);
@@ -238,13 +321,16 @@ fn help_groups_global_options_includes_examples_and_errors_are_structured() {
     // 2. Structured JSON errors include machine-readable `code` and `hint`
     let (_tmp, db) = setup_multi_root_catalog();
     let db_s = db.to_str().unwrap();
-    let (code, _stdout, stderr) = run_cli(&["--db", db_s, "move", "--to", "/NoSuchAlbum", "1", "--json"]);
+    let (code, _stdout, stderr) =
+        run_cli(&["--db", db_s, "move", "--to", "/NoSuchAlbum", "1", "--json"]);
     assert_eq!(code, 4);
     let err: Value = serde_json::from_str(&stderr).expect("valid json error");
     assert_eq!(err["code"], "NOT_FOUND");
     assert_eq!(err["exit_code"], 4);
     assert!(
-        err["hint"].as_str().is_some_and(|h| h.contains("--create-album")),
+        err["hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("--create-album")),
         "expected --create-album hint in: {err}"
     );
 
@@ -268,8 +354,13 @@ fn digikam_output_env_var_sets_default_format_without_blocking_flags() {
         .env("DIGIKAM_OUTPUT", "json")
         .output()
         .expect("spawn digikam-cli");
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let v: Value = serde_json::from_slice(&out.stdout).expect("valid json from DIGIKAM_OUTPUT=json");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value =
+        serde_json::from_slice(&out.stdout).expect("valid json from DIGIKAM_OUTPUT=json");
     assert_eq!(v["duplicate_groups"], 3);
 
     // 2. Explicit --ndjson overrides DIGIKAM_OUTPUT=json cleanly (no flag conflict)
@@ -278,7 +369,11 @@ fn digikam_output_env_var_sets_default_format_without_blocking_flags() {
         .env("DIGIKAM_OUTPUT", "json")
         .output()
         .expect("spawn digikam-cli");
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let text = String::from_utf8(out.stdout).unwrap();
     assert_eq!(text.lines().count(), 3);
 
@@ -299,14 +394,26 @@ fn consistency_fixes_multi_root_query_move_create_album_dry_run_and_history_labe
     // 1. Human `query` on a multi-root catalog displays collection root labels
     let (code, stdout, stderr) = run_cli(&["--db", db_s, "query"]);
     assert_eq!(code, 0, "stderr: {stderr}");
-    assert!(stdout.contains("[photos_main]"), "expected [photos_main] in multi-root query:\n{stdout}");
-    assert!(stdout.contains("[photos_backup]"), "expected [photos_backup] in multi-root query:\n{stdout}");
+    assert!(
+        stdout.contains("[photos_main]"),
+        "expected [photos_main] in multi-root query:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("[photos_backup]"),
+        "expected [photos_backup] in multi-root query:\n{stdout}"
+    );
 
     // 2. `history` records CLI flag value (`accepted`) instead of internal tag name (`Pick Label Accepted`)
     let (code, stdout, stderr) = run_cli(&["--db", db_s, "history"]);
     assert_eq!(code, 0, "stderr: {stderr}");
-    assert!(stdout.contains("label --pick accepted"), "expected CLI label value in history:\n{stdout}");
-    assert!(!stdout.contains("Pick Label Accepted"), "internal tag name leaked into history:\n{stdout}");
+    assert!(
+        stdout.contains("label --pick accepted"),
+        "expected CLI label value in history:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("Pick Label Accepted"),
+        "internal tag name leaked into history:\n{stdout}"
+    );
 
     // 3. `move --to /Trash --create-album --dry-run` surfaces planned album creations in table and JSON
     let (code, dup_json, _) = run_cli(&["--db", db_s, "duplicates", "--json"]);
@@ -324,14 +431,24 @@ fn consistency_fixes_multi_root_query_move_create_album_dry_run_and_history_labe
     }
     assert_eq!(target_ids.len(), 3);
 
-    let mut args = vec!["--db", db_s, "move", "--to", "/Trash", "--create-album", "--dry-run"];
+    let mut args = vec![
+        "--db",
+        db_s,
+        "move",
+        "--to",
+        "/Trash",
+        "--create-album",
+        "--dry-run",
+    ];
     for id in &target_ids {
         args.push(id.as_str());
     }
     let (code, stdout, stderr) = run_cli(&args);
     assert_eq!(code, 0, "stderr: {stderr}");
     assert!(
-        stdout.contains("album +create") && stdout.contains("photos_main/Trash") && stdout.contains("photos_backup/Trash"),
+        stdout.contains("album +create")
+            && stdout.contains("photos_main/Trash")
+            && stdout.contains("photos_backup/Trash"),
         "expected both planned /Trash album creations in dry-run table:\n{stdout}"
     );
 
@@ -339,6 +456,12 @@ fn consistency_fixes_multi_root_query_move_create_album_dry_run_and_history_labe
     let (code, stdout, stderr) = run_cli(&args);
     assert_eq!(code, 0, "stderr: {stderr}");
     let dry: Value = serde_json::from_str(&stdout).unwrap();
-    let created = dry["created_albums"].as_array().expect("created_albums array");
-    assert_eq!(created.len(), 2, "expected 2 created_albums (one per root): {created:?}");
+    let created = dry["created_albums"]
+        .as_array()
+        .expect("created_albums array");
+    assert_eq!(
+        created.len(),
+        2,
+        "expected 2 created_albums (one per root): {created:?}"
+    );
 }

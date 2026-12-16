@@ -98,8 +98,8 @@ pub fn resolve_album_root_path(
     specific_path: Option<&str>,
 ) -> Option<String> {
     let ident = identifier?;
-    let base = extract_query_param(ident, "mountpath")
-        .or_else(|| extract_query_param(ident, "path"))?;
+    let base =
+        extract_query_param(ident, "mountpath").or_else(|| extract_query_param(ident, "path"))?;
     let sub = specific_path.unwrap_or("");
     if sub.is_empty() || sub == "/" {
         Some(base)

@@ -11,7 +11,12 @@ fn run_cli(args: &[&str]) -> (i32, String, String) {
     full_args.extend_from_slice(args);
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    let code = digikam_cli::run(full_args, Cursor::new(Vec::<u8>::new()), &mut stdout, &mut stderr);
+    let code = digikam_cli::run(
+        full_args,
+        Cursor::new(Vec::<u8>::new()),
+        &mut stdout,
+        &mut stderr,
+    );
     (
         code,
         String::from_utf8(stdout).expect("utf8 stdout"),
@@ -82,10 +87,7 @@ fn relocate_network_rewrites_album_root_and_truncates_wal() {
         .execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;")
         .unwrap();
     writer
-        .execute(
-            "INSERT INTO Tags (pid, name) VALUES (0, 'WalFrameTag')",
-            [],
-        )
+        .execute("INSERT INTO Tags (pid, name) VALUES (0, 'WalFrameTag')", [])
         .unwrap();
     drop(writer);
 
@@ -366,7 +368,10 @@ fn relocate_dry_run_makes_zero_db_wal_or_oplog_changes_and_prints_table() {
     ]);
     assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
     assert!(stdout.contains("DRY-RUN"), "stdout={stdout}");
-    assert!(stdout.contains(&format!("root #{root_id}")), "stdout={stdout}");
+    assert!(
+        stdout.contains(&format!("root #{root_id}")),
+        "stdout={stdout}"
+    );
     assert!(
         stdout.contains("networkshareid:?mountpath=/Volumes/photos"),
         "stdout={stdout}"
@@ -560,8 +565,11 @@ fn relocate_rejects_unknown_from_missing_uuid_relative_to_and_non_v17_schema() {
     // Non-v17 schema guard -> exit 3 (SCHEMA_MISMATCH) without --force, succeeds with --force
     {
         let conn = Connection::open(&db).unwrap();
-        conn.execute("UPDATE Settings SET value = '18' WHERE keyword = 'DBVersion'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE Settings SET value = '18' WHERE keyword = 'DBVersion'",
+            [],
+        )
+        .unwrap();
     }
     let (code, _, stderr) = run_cli(&[
         "--db",
@@ -602,11 +610,15 @@ fn relocate_aborts_before_mutation_when_active_reader_blocks_wal_checkpoint() {
 
     // Reader opens an active snapshot BEFORE new WAL writes occur, pinning the WAL tail.
     let reader = Connection::open(&db).unwrap();
-    reader.execute_batch("BEGIN; SELECT COUNT(*) FROM AlbumRoots;").unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT COUNT(*) FROM AlbumRoots;")
+        .unwrap();
 
     let writer = Connection::open(&db).unwrap();
     writer
-        .execute_batch("PRAGMA wal_autocheckpoint = 0; INSERT INTO Tags (pid, name) VALUES (0, 'PinnedWal');")
+        .execute_batch(
+            "PRAGMA wal_autocheckpoint = 0; INSERT INTO Tags (pid, name) VALUES (0, 'PinnedWal');",
+        )
         .unwrap();
     drop(writer);
 

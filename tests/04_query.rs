@@ -10,7 +10,12 @@ fn run_cli(args: &[&str]) -> (i32, String, String) {
     full_args.extend_from_slice(args);
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    let code = digikam_cli::run(full_args, Cursor::new(Vec::<u8>::new()), &mut stdout, &mut stderr);
+    let code = digikam_cli::run(
+        full_args,
+        Cursor::new(Vec::<u8>::new()),
+        &mut stdout,
+        &mut stderr,
+    );
     (
         code,
         String::from_utf8(stdout).expect("utf8 stdout"),
@@ -71,7 +76,9 @@ fn write_xmp_sidecar(
         attrs.push_str(&format!(r#" tiff:Model="{md}""#));
     }
     if let Some((lat, lon)) = gps {
-        attrs.push_str(&format!(r#" exif:GPSLatitude="{lat}" exif:GPSLongitude="{lon}""#));
+        attrs.push_str(&format!(
+            r#" exif:GPSLatitude="{lat}" exif:GPSLongitude="{lon}""#
+        ));
     }
 
     let tag_lis: String = tags
@@ -295,16 +302,18 @@ fn albums_and_tags_list_counts_hierarchies_and_hide_internal_tags_by_default() {
     assert!(all_tags
         .iter()
         .any(|t| t["path"] == "_Digikam_Internal_Tags_"));
-    assert!(all_tags
-        .iter()
-        .any(|t| t["path"] == "_Digikam_Internal_Tags_/Pick Label Accepted"
-            && t["item_count"] == 1));
+    assert!(all_tags.iter().any(
+        |t| t["path"] == "_Digikam_Internal_Tags_/Pick Label Accepted" && t["item_count"] == 1
+    ));
 
     // Read-only warning on non-v17 schema version
     {
         let conn = Connection::open(&db).unwrap();
-        conn.execute("UPDATE Settings SET value = '18' WHERE keyword = 'DBVersion'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE Settings SET value = '18' WHERE keyword = 'DBVersion'",
+            [],
+        )
+        .unwrap();
     }
     let (code, _stdout, stderr) = run_cli(&["--db", db_str, "--json", "tags"]);
     assert_eq!(code, 0);
@@ -389,8 +398,7 @@ fn query_filters_album_hierarchical_tag_untagged_obsolete_pagination_and_formats
         .any(|it| it["name"] == "gone.png" && it["status"] == 3));
 
     // --album prefix filter (/2026 matches /2026/tokyo and /2026/video, not /2025/home)
-    let (code, stdout, stderr) =
-        run_cli(&["--db", db_str, "--json", "query", "--album", "/2026"]);
+    let (code, stdout, stderr) = run_cli(&["--db", db_str, "--json", "query", "--album", "/2026"]);
     assert_eq!(code, 0, "query --album failed: stderr={stderr}");
     let album_items: Vec<Value> = serde_json::from_str(&stdout).unwrap();
     let names: Vec<&str> = album_items
@@ -403,8 +411,7 @@ fn query_filters_album_hierarchical_tag_untagged_obsolete_pagination_and_formats
     assert!(names.contains(&"clip.mp4"));
 
     // --tag People matches both People/Alice and People/Bob via TagsTree
-    let (code, stdout, stderr) =
-        run_cli(&["--db", db_str, "--json", "query", "--tag", "People"]);
+    let (code, stdout, stderr) = run_cli(&["--db", db_str, "--json", "query", "--tag", "People"]);
     assert_eq!(code, 0, "query --tag People failed: stderr={stderr}");
     let people_items: Vec<Value> = serde_json::from_str(&stdout).unwrap();
     let names: Vec<&str> = people_items
@@ -469,16 +476,14 @@ fn query_filters_rating_pick_color_dates_camera_gps_duplicates_and_validates_inp
     let db_str = db.to_str().unwrap();
 
     // --rating >=4 -> shibuya.png (5)
-    let (code, stdout, stderr) =
-        run_cli(&["--db", db_str, "--json", "query", "--rating", ">=4"]);
+    let (code, stdout, stderr) = run_cli(&["--db", db_str, "--json", "query", "--rating", ">=4"]);
     assert_eq!(code, 0, "rating >=4 failed: stderr={stderr}");
     let items: Vec<Value> = serde_json::from_str(&stdout).unwrap();
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["name"], "shibuya.png");
 
     // --rating 3..5 -> shibuya.png (5), ramen.png (3)
-    let (code, stdout, stderr) =
-        run_cli(&["--db", db_str, "--json", "query", "--rating", "3..5"]);
+    let (code, stdout, stderr) = run_cli(&["--db", db_str, "--json", "query", "--rating", "3..5"]);
     assert_eq!(code, 0, "rating 3..5 failed: stderr={stderr}");
     let items: Vec<Value> = serde_json::from_str(&stdout).unwrap();
     assert_eq!(items.len(), 2);
@@ -517,16 +522,14 @@ fn query_filters_rating_pick_color_dates_camera_gps_duplicates_and_validates_inp
     assert!(names.contains(&"clip.mp4"));
 
     // --color green -> shibuya.png
-    let (code, stdout, stderr) =
-        run_cli(&["--db", db_str, "--json", "query", "--color", "green"]);
+    let (code, stdout, stderr) = run_cli(&["--db", db_str, "--json", "query", "--color", "green"]);
     assert_eq!(code, 0, "color green failed: stderr={stderr}");
     let items: Vec<Value> = serde_json::from_str(&stdout).unwrap();
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["name"], "shibuya.png");
 
     // --color none -> portrait_copy.png, clip.mp4
-    let (code, stdout, stderr) =
-        run_cli(&["--db", db_str, "--json", "query", "--color", "none"]);
+    let (code, stdout, stderr) = run_cli(&["--db", db_str, "--json", "query", "--color", "none"]);
     assert_eq!(code, 0, "color none failed: stderr={stderr}");
     let items: Vec<Value> = serde_json::from_str(&stdout).unwrap();
     let names: Vec<&str> = items.iter().map(|i| i["name"].as_str().unwrap()).collect();
@@ -553,8 +556,7 @@ fn query_filters_rating_pick_color_dates_camera_gps_duplicates_and_validates_inp
     assert!(names.contains(&"ramen.png"));
 
     // --camera canon (case-insensitive across make/model) -> shibuya.png, portrait.png
-    let (code, stdout, stderr) =
-        run_cli(&["--db", db_str, "--json", "query", "--camera", "canon"]);
+    let (code, stdout, stderr) = run_cli(&["--db", db_str, "--json", "query", "--camera", "canon"]);
     assert_eq!(code, 0, "camera canon failed: stderr={stderr}");
     let items: Vec<Value> = serde_json::from_str(&stdout).unwrap();
     let names: Vec<&str> = items.iter().map(|i| i["name"].as_str().unwrap()).collect();
@@ -704,29 +706,69 @@ fn query_duplicates_handles_obsolete_null_size_and_scales_linearly() {
         for g in 0..5_i64 {
             let hash = format!("duphash_{g:04x}");
             let size = 50_000 + g;
-            stmt.execute(rusqlite::params![format!("dup_{g}_a.jpg"), 1_i64, size, hash])
-                .unwrap();
-            stmt.execute(rusqlite::params![format!("dup_{g}_b.jpg"), 1_i64, size, hash])
-                .unwrap();
+            stmt.execute(rusqlite::params![
+                format!("dup_{g}_a.jpg"),
+                1_i64,
+                size,
+                hash
+            ])
+            .unwrap();
+            stmt.execute(rusqlite::params![
+                format!("dup_{g}_b.jpg"),
+                1_i64,
+                size,
+                hash
+            ])
+            .unwrap();
         }
 
         // Same hash, different fileSize -> NOT duplicates
-        stmt.execute(rusqlite::params!["diffsize_a.jpg", 1_i64, 1111_i64, "diffsize_hash"])
-            .unwrap();
-        stmt.execute(rusqlite::params!["diffsize_b.jpg", 1_i64, 2222_i64, "diffsize_hash"])
-            .unwrap();
+        stmt.execute(rusqlite::params![
+            "diffsize_a.jpg",
+            1_i64,
+            1111_i64,
+            "diffsize_hash"
+        ])
+        .unwrap();
+        stmt.execute(rusqlite::params![
+            "diffsize_b.jpg",
+            1_i64,
+            2222_i64,
+            "diffsize_hash"
+        ])
+        .unwrap();
 
         // Same hash, both fileSize IS NULL -> duplicates (1 group, 2 items)
-        stmt.execute(rusqlite::params!["nullsize_a.jpg", 1_i64, Option::<i64>::None, "nullsize_hash"])
-            .unwrap();
-        stmt.execute(rusqlite::params!["nullsize_b.jpg", 1_i64, Option::<i64>::None, "nullsize_hash"])
-            .unwrap();
+        stmt.execute(rusqlite::params![
+            "nullsize_a.jpg",
+            1_i64,
+            Option::<i64>::None,
+            "nullsize_hash"
+        ])
+        .unwrap();
+        stmt.execute(rusqlite::params![
+            "nullsize_b.jpg",
+            1_i64,
+            Option::<i64>::None,
+            "nullsize_hash"
+        ])
+        .unwrap();
 
         // Visible + obsolete sharing (uniqueHash, fileSize): duplicate only with --include-obsolete
-        stmt.execute(rusqlite::params!["obs_vis.jpg", 1_i64, 7777_i64, "obsolete_pair_hash"])
-            .unwrap();
-        stmt.execute(rusqlite::params!["obs_gone.jpg", 3_i64, 7777_i64, "obsolete_pair_hash"])
-            .unwrap();
+        stmt.execute(rusqlite::params![
+            "obs_vis.jpg",
+            1_i64,
+            7777_i64,
+            "obsolete_pair_hash"
+        ])
+        .unwrap();
+        stmt.execute(rusqlite::params![
+            "obs_gone.jpg",
+            3_i64,
+            7777_i64,
+            "obsolete_pair_hash"
+        ])
+        .unwrap();
 
         drop(stmt);
         tx.commit().unwrap();
@@ -744,7 +786,11 @@ fn query_duplicates_handles_obsolete_null_size_and_scales_linearly() {
 
     let items: Vec<Value> = serde_json::from_str(&stdout).unwrap();
     let names: Vec<&str> = items.iter().map(|i| i["name"].as_str().unwrap()).collect();
-    assert_eq!(names.len(), 12, "expected 12 visible duplicate items, got {names:?}");
+    assert_eq!(
+        names.len(),
+        12,
+        "expected 12 visible duplicate items, got {names:?}"
+    );
     assert!(names.contains(&"nullsize_a.jpg"));
     assert!(names.contains(&"nullsize_b.jpg"));
     assert!(!names.contains(&"diffsize_a.jpg"));
@@ -759,9 +805,15 @@ fn query_duplicates_handles_obsolete_null_size_and_scales_linearly() {
         "--duplicates",
         "--include-obsolete",
     ]);
-    assert_eq!(code, 0, "query --duplicates --include-obsolete failed: stderr={stderr}");
+    assert_eq!(
+        code, 0,
+        "query --duplicates --include-obsolete failed: stderr={stderr}"
+    );
     let items_all: Vec<Value> = serde_json::from_str(&stdout).unwrap();
-    let names_all: Vec<&str> = items_all.iter().map(|i| i["name"].as_str().unwrap()).collect();
+    let names_all: Vec<&str> = items_all
+        .iter()
+        .map(|i| i["name"].as_str().unwrap())
+        .collect();
     assert_eq!(names_all.len(), 14);
     assert!(names_all.contains(&"obs_vis.jpg"));
     assert!(names_all.contains(&"obs_gone.jpg"));

@@ -41,7 +41,12 @@ fn run_cli(args: &[&str]) -> (i32, String, String) {
     full_args.extend_from_slice(args);
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    let code = digikam_cli::run(full_args, Cursor::new(Vec::<u8>::new()), &mut stdout, &mut stderr);
+    let code = digikam_cli::run(
+        full_args,
+        Cursor::new(Vec::<u8>::new()),
+        &mut stdout,
+        &mut stderr,
+    );
     (
         code,
         String::from_utf8(stdout).expect("utf8 stdout"),
@@ -97,8 +102,13 @@ fn scan_records_unique_hash_v3_matching_digikam_across_all_size_regimes() {
         expected.push((name, size as i64, expected_digikam_v3_hash(&data)));
     }
 
-    let (code, stdout, stderr) =
-        run_cli(&["--db", db.to_str().unwrap(), "--json", "scan", root.to_str().unwrap()]);
+    let (code, stdout, stderr) = run_cli(&[
+        "--db",
+        db.to_str().unwrap(),
+        "--json",
+        "scan",
+        root.to_str().unwrap(),
+    ]);
     assert_eq!(code, 0, "scan failed: stdout={stdout} stderr={stderr}");
 
     let conn = Connection::open(&db).unwrap();
@@ -392,7 +402,10 @@ fn scan_extracts_exif_tiff_video_and_overlays_xmp_sidecar_with_max_mtime() {
   </rdf:Description>
  </rdf:RDF>
 </x:xmpmeta>"#;
-    write_file(&root.join("tokyo/scan.tif"), &build_minimal_tiff_with_xmp(tiff_xmp));
+    write_file(
+        &root.join("tokyo/scan.tif"),
+        &build_minimal_tiff_with_xmp(tiff_xmp),
+    );
 
     let xmp_path = root.join("tokyo/shot.jpg.xmp");
     let xmp_body = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
@@ -551,7 +564,10 @@ fn scan_extracts_exif_tiff_video_and_overlays_xmp_sidecar_with_max_mtime() {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .unwrap();
-    assert_eq!((tw, th, tfmt.as_str(), tmake.as_str()), (320, 240, "TIFF", "Leica"));
+    assert_eq!(
+        (tw, th, tfmt.as_str(), tmake.as_str()),
+        (320, 240, "TIFF", "Leica")
+    );
     assert!((tlat - 48.8566).abs() < 1e-2);
 
     // Verify VideoMetadata for clip.mp4
@@ -566,7 +582,10 @@ fn scan_extracts_exif_tiff_video_and_overlays_xmp_sidecar_with_max_mtime() {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .unwrap();
-    assert_eq!((vw, vh, vdur.as_str(), vfps.as_str(), vcodec.as_str()), (1920, 1080, "5000", "30.00", "avc1"));
+    assert_eq!(
+        (vw, vh, vdur.as_str(), vfps.as_str(), vcodec.as_str()),
+        (1920, 1080, "5000", "30.00", "avc1")
+    );
 
     // Updating sidecar by removing Street + comment triggers stale cleanup on rescan
     let updated_xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
@@ -580,13 +599,21 @@ fn scan_extracts_exif_tiff_video_and_overlays_xmp_sidecar_with_max_mtime() {
 </x:xmpmeta>"#;
     std::thread::sleep(std::time::Duration::from_secs(2));
     write_file(&xmp_path, updated_xmp.as_bytes());
-    let (code, _, stderr) = run_cli(&["--db", db.to_str().unwrap(), "scan", root.to_str().unwrap()]);
+    let (code, _, stderr) =
+        run_cli(&["--db", db.to_str().unwrap(), "scan", root.to_str().unwrap()]);
     assert_eq!(code, 0, "rescan after sidecar edit failed: stderr={stderr}");
 
     let comment_count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM ImageComments WHERE imageid = ?1", [info.id], |r| r.get(0))
+        .query_row(
+            "SELECT COUNT(*) FROM ImageComments WHERE imageid = ?1",
+            [info.id],
+            |r| r.get(0),
+        )
         .unwrap();
-    assert_eq!(comment_count, 0, "stale comment should be cleared on rescan");
+    assert_eq!(
+        comment_count, 0,
+        "stale comment should be cleared on rescan"
+    );
     let street_count: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM ImageTags INNER JOIN Tags ON Tags.id = ImageTags.tagid WHERE imageid = ?1 AND Tags.name = 'Street'",
@@ -640,7 +667,11 @@ fn scan_incremental_full_rescan_and_missing_item_obsolete_vs_prune() {
     {
         let conn = Connection::open(&db).unwrap();
         let status: i64 = conn
-            .query_row("SELECT status FROM Images WHERE name = 'gone.png'", [], |r| r.get(0))
+            .query_row(
+                "SELECT status FROM Images WHERE name = 'gone.png'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(status, 3);
     }
@@ -652,15 +683,25 @@ fn scan_incremental_full_rescan_and_missing_item_obsolete_vs_prune() {
     assert_eq!(r4["items_skipped"], 0);
     assert_eq!(r4["items_updated"], 2);
 
-    let (code, stdout, stderr) =
-        run_cli(&["--db", db_str, "--json", "scan", root_str, "--prune-missing"]);
+    let (code, stdout, stderr) = run_cli(&[
+        "--db",
+        db_str,
+        "--json",
+        "scan",
+        root_str,
+        "--prune-missing",
+    ]);
     assert_eq!(code, 0, "stderr={stderr}");
     let r5: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(r5["items_pruned"], 1);
 
     let conn = Connection::open(&db).unwrap();
     let count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM Images WHERE name = 'gone.png'", [], |r| r.get(0))
+        .query_row(
+            "SELECT COUNT(*) FROM Images WHERE name = 'gone.png'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(count, 0);
 }
@@ -746,7 +787,10 @@ fn metadata_fallback_seam_respects_default_no_exiftool_exiftool_only_and_errors(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .unwrap();
-    assert_eq!((make.as_str(), w, h, fmt.as_str()), ("StubCamera", 6000, 4000, "RAW-CR2"));
+    assert_eq!(
+        (make.as_str(), w, h, fmt.as_str()),
+        ("StubCamera", 6000, 4000, "RAW-CR2")
+    );
 
     // 3. --exiftool-only routes BOTH items through fallback
     let stub = StubFallback {
@@ -765,11 +809,13 @@ fn metadata_fallback_seam_respects_default_no_exiftool_exiftool_only_and_errors(
         calls: AtomicUsize::new(0),
     };
     err_buf.clear();
-    let r4 = run_scan_with_fallback(&base_opts(false, false), Some(&failing), &mut err_buf).unwrap();
+    let r4 =
+        run_scan_with_fallback(&base_opts(false, false), Some(&failing), &mut err_buf).unwrap();
     assert_eq!(r4.warnings, 1);
     assert!(String::from_utf8_lossy(&err_buf).contains("timed out"));
 
-    let err = run_scan_with_fallback(&base_opts(false, true), Some(&failing), &mut err_buf).unwrap_err();
+    let err =
+        run_scan_with_fallback(&base_opts(false, true), Some(&failing), &mut err_buf).unwrap_err();
     assert_ne!(err.exit_code(), 0);
 
     // 5. Absent exiftool: default mode succeeds with 0 errors; --exiftool-only fails
@@ -782,7 +828,8 @@ fn metadata_fallback_seam_respects_default_no_exiftool_exiftool_only_and_errors(
     assert!(!r5.exiftool_used);
     assert_eq!(r5.warnings, 0);
 
-    let err = run_scan_with_fallback(&base_opts(false, true), Some(&absent), &mut err_buf).unwrap_err();
+    let err =
+        run_scan_with_fallback(&base_opts(false, true), Some(&absent), &mut err_buf).unwrap_err();
     assert_ne!(err.exit_code(), 0);
 }
 

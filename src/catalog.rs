@@ -3,9 +3,7 @@ use std::io::Write;
 use std::path::Path;
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
-use rusqlite::{
-    params, params_from_iter, types::Value as SqlValue, Connection, OptionalExtension,
-};
+use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection, OptionalExtension};
 use serde::Serialize;
 
 use crate::error::CliError;
@@ -285,7 +283,10 @@ pub fn validate_query_fields(fields: &[String]) -> Result<Vec<String>, CliError>
     Ok(out)
 }
 
-pub fn project_query_item(item: &QueryItem, fields: &[String]) -> Result<serde_json::Value, CliError> {
+pub fn project_query_item(
+    item: &QueryItem,
+    fields: &[String],
+) -> Result<serde_json::Value, CliError> {
     let full = serde_json::to_value(item).map_err(|e| CliError::Other(e.to_string()))?;
     let Some(obj) = full.as_object() else {
         return Ok(full);
@@ -577,7 +578,10 @@ pub fn list_tags(
     )?;
     let counts: HashMap<i64, (i64, i64)> = stmt
         .query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, (row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)))
+            Ok((
+                row.get::<_, i64>(0)?,
+                (row.get::<_, i64>(1)?, row.get::<_, i64>(2)?),
+            ))
         })?
         .collect::<Result<HashMap<_, _>, _>>()?;
 
@@ -588,7 +592,10 @@ pub fn list_tags(
             if !include_internal && internal {
                 return None;
             }
-            let path = path_map.get(&t.id).cloned().unwrap_or_else(|| t.name.clone());
+            let path = path_map
+                .get(&t.id)
+                .cloned()
+                .unwrap_or_else(|| t.name.clone());
             let (item_count, recursive_item_count) = counts.get(&t.id).copied().unwrap_or((0, 0));
             Some(TagEntry {
                 id: t.id,
@@ -935,11 +942,7 @@ fn build_query_parts(
     opts: &QueryOptions,
     internal_ids: &HashSet<i64>,
 ) -> Result<Option<BuiltQueryParts>, CliError> {
-    let rating_filter = opts
-        .rating
-        .as_deref()
-        .map(parse_rating_expr)
-        .transpose()?;
+    let rating_filter = opts.rating.as_deref().map(parse_rating_expr).transpose()?;
     let after_bound = opts
         .after
         .as_deref()
@@ -1015,9 +1018,8 @@ fn build_query_parts(
                 bind_params.push(SqlValue::Integer(v));
             }
             RatingFilter::Lt(v) => {
-                clauses.push(
-                    "ii.rating IS NOT NULL AND ii.rating >= 0 AND ii.rating < ?".to_string(),
-                );
+                clauses
+                    .push("ii.rating IS NOT NULL AND ii.rating >= 0 AND ii.rating < ?".to_string());
                 bind_params.push(SqlValue::Integer(v));
             }
             RatingFilter::Range(lo, hi) => {
@@ -1080,7 +1082,8 @@ fn build_query_parts(
     }
 
     if opts.has_gps {
-        clauses.push("ip.latitudeNumber IS NOT NULL AND ip.longitudeNumber IS NOT NULL".to_string());
+        clauses
+            .push("ip.latitudeNumber IS NOT NULL AND ip.longitudeNumber IS NOT NULL".to_string());
     }
 
     let (cte_sql, dup_join_sql) = if opts.duplicates {
@@ -2113,11 +2116,12 @@ pub fn mutate_tag_add(
                 .collect();
 
             if let Some(existing_tid) = plan.existing_leaf_id {
-                let mut stmt = conn
-                    .prepare("SELECT 1 FROM ImageTags WHERE imageid = ?1 AND tagid = ?2")?;
+                let mut stmt =
+                    conn.prepare("SELECT 1 FROM ImageTags WHERE imageid = ?1 AND tagid = ?2")?;
                 for &item_id in item_ids {
-                    let already: Option<i64> =
-                        stmt.query_row(params![item_id, existing_tid], |r| r.get(0)).optional()?;
+                    let already: Option<i64> = stmt
+                        .query_row(params![item_id, existing_tid], |r| r.get(0))
+                        .optional()?;
                     if already.is_none() {
                         ops.push(JournalOp::AddTag {
                             item_id,
@@ -2145,8 +2149,9 @@ pub fn mutate_tag_add(
             let mut insert =
                 tx.prepare("INSERT INTO ImageTags (imageid, tagid) VALUES (?1, ?2)")?;
             for &item_id in item_ids {
-                let already: Option<i64> =
-                    check.query_row(params![item_id, tag_id], |r| r.get(0)).optional()?;
+                let already: Option<i64> = check
+                    .query_row(params![item_id, tag_id], |r| r.get(0))
+                    .optional()?;
                 if already.is_none() {
                     insert.execute(params![item_id, tag_id])?;
                     ops.push(JournalOp::AddTag {
@@ -2188,8 +2193,9 @@ pub fn mutate_tag_remove(
                 conn.prepare("SELECT 1 FROM ImageTags WHERE imageid = ?1 AND tagid = ?2")?;
             let mut ops = Vec::new();
             for &item_id in item_ids {
-                let present: Option<i64> =
-                    stmt.query_row(params![item_id, tag_id], |r| r.get(0)).optional()?;
+                let present: Option<i64> = stmt
+                    .query_row(params![item_id, tag_id], |r| r.get(0))
+                    .optional()?;
                 if present.is_some() {
                     ops.push(JournalOp::RemoveTag {
                         item_id,

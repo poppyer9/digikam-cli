@@ -117,8 +117,7 @@ pub fn run_doctor(db_path: &Path, stderr: &mut dyn Write) -> Result<DoctorReport
     let integrity_rows: Vec<String> = stmt
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
-    let integrity_ok = integrity_rows.len() == 1
-        && integrity_rows[0].eq_ignore_ascii_case("ok");
+    let integrity_ok = integrity_rows.len() == 1 && integrity_rows[0].eq_ignore_ascii_case("ok");
     let integrity_messages = if integrity_ok {
         Vec::new()
     } else {
@@ -149,10 +148,8 @@ pub fn run_doctor(db_path: &Path, stderr: &mut dyn Write) -> Result<DoctorReport
             &conn,
             "SELECT COUNT(*) FROM Images WHERE album IS NOT NULL AND album NOT IN (SELECT id FROM Albums)",
         )?;
-        let images_with_null_album = query_i64(
-            &conn,
-            "SELECT COUNT(*) FROM Images WHERE album IS NULL",
-        )?;
+        let images_with_null_album =
+            query_i64(&conn, "SELECT COUNT(*) FROM Images WHERE album IS NULL")?;
         let image_tags_without_image = query_i64(
             &conn,
             "SELECT COUNT(*) FROM ImageTags WHERE imageid NOT IN (SELECT id FROM Images)",
@@ -199,9 +196,8 @@ pub fn run_doctor(db_path: &Path, stderr: &mut dyn Write) -> Result<DoctorReport
 
     let mut album_roots = Vec::new();
     if table_exists(&conn, "AlbumRoots")? {
-        let mut root_stmt = conn.prepare(
-            "SELECT id, label, identifier, specificPath FROM AlbumRoots ORDER BY id",
-        )?;
+        let mut root_stmt =
+            conn.prepare("SELECT id, label, identifier, specificPath FROM AlbumRoots ORDER BY id")?;
         let rows = root_stmt.query_map([], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -244,8 +240,11 @@ pub fn run_doctor(db_path: &Path, stderr: &mut dyn Write) -> Result<DoctorReport
     };
 
     let any_missing_root = album_roots.iter().any(|r| r.status == "missing");
-    let healthy =
-        integrity_ok && schema_info.is_v17 && has_core_tables && orphans.total() == 0 && !any_missing_root;
+    let healthy = integrity_ok
+        && schema_info.is_v17
+        && has_core_tables
+        && orphans.total() == 0
+        && !any_missing_root;
 
     Ok(DoctorReport {
         db_path: db_path.display().to_string(),

@@ -60,8 +60,16 @@ pub fn percent_encode_query_value(value: &str) -> String {
             out.push('%');
             let hi = (b >> 4) & 0x0f;
             let lo = b & 0x0f;
-            out.push(char::from_digit(hi as u32, 16).unwrap().to_ascii_uppercase());
-            out.push(char::from_digit(lo as u32, 16).unwrap().to_ascii_uppercase());
+            out.push(
+                char::from_digit(hi as u32, 16)
+                    .unwrap()
+                    .to_ascii_uppercase(),
+            );
+            out.push(
+                char::from_digit(lo as u32, 16)
+                    .unwrap()
+                    .to_ascii_uppercase(),
+            );
         }
     }
     out
@@ -115,7 +123,10 @@ fn build_target_root_state(
 
     let (identifier, specific_path, root_type) = match relocate_type {
         RelocateType::Network => (
-            format!("networkshareid:?mountpath={}", percent_encode_query_value(clean_to)),
+            format!(
+                "networkshareid:?mountpath={}",
+                percent_encode_query_value(clean_to)
+            ),
             "/".to_string(),
             CollectionRootType::Network,
         ),
@@ -125,9 +136,14 @@ fn build_target_root_state(
             CollectionRootType::VolumeHardWired,
         ),
         RelocateType::LocalUuid => {
-            let raw_uuid = uuid.map(str::trim).filter(|u| !u.is_empty()).ok_or_else(|| {
-                CliError::Usage("--uuid <UUID> is required when --type is local-uuid".to_string())
-            })?;
+            let raw_uuid = uuid
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .ok_or_else(|| {
+                    CliError::Usage(
+                        "--uuid <UUID> is required when --type is local-uuid".to_string(),
+                    )
+                })?;
             let mut ident = format!("volumeid:?uuid={}", percent_encode_query_value(raw_uuid));
             if let Some(file_uuid) = read_collection_file_uuid(Path::new(clean_to)) {
                 ident.push_str("&fileuuid=");
@@ -161,10 +177,7 @@ fn paths_match(candidate: &str, from: &str, from_canon: Option<&Path>) -> bool {
     false
 }
 
-fn match_album_root(
-    conn: &Connection,
-    from: &str,
-) -> Result<(i64, RelocateRootState), CliError> {
+fn match_album_root(conn: &Connection, from: &str) -> Result<(i64, RelocateRootState), CliError> {
     let mut stmt = conn.prepare(
         "SELECT id, identifier, specificPath, caseSensitivity, type
          FROM AlbumRoots
@@ -276,8 +289,12 @@ pub fn run_relocate(
         return Err(CliError::Usage("--from cannot be empty".to_string()));
     }
     let clean_to = normalize_abs_path(opts.to, "--to")?;
-    let target_state =
-        build_target_root_state(&clean_to, opts.relocate_type, opts.uuid, opts.case_sensitive)?;
+    let target_state = build_target_root_state(
+        &clean_to,
+        opts.relocate_type,
+        opts.uuid,
+        opts.case_sensitive,
+    )?;
 
     // Pre-flight WAL checkpoint before committing so an active blocking reader fails before any mutation.
     if !opts.mutation.dry_run {

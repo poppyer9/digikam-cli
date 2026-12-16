@@ -52,13 +52,7 @@ fn write_json_error(
 fn emit_cli_error(err: &CliError, json_mode: bool, stderr: &mut dyn Write) -> i32 {
     let code = err.exit_code();
     if json_mode {
-        write_json_error(
-            stderr,
-            err.error_code(),
-            err.to_string(),
-            err.hint(),
-            code,
-        );
+        write_json_error(stderr, err.error_code(), err.to_string(), err.hint(), code);
     } else {
         let _ = writeln!(stderr, "error: {err}");
     }
@@ -204,14 +198,11 @@ fn dispatch(
 ) -> Result<(), CliError> {
     match &cli.command {
         Command::Init { db_path } => {
-            let target = db_path
-                .clone()
-                .or_else(|| cli.db.clone())
-                .ok_or_else(|| {
-                    CliError::Usage(
-                        "Missing database path: pass `init <DB_PATH>` or `--db <PATH>`".to_string(),
-                    )
-                })?;
+            let target = db_path.clone().or_else(|| cli.db.clone()).ok_or_else(|| {
+                CliError::Usage(
+                    "Missing database path: pass `init <DB_PATH>` or `--db <PATH>`".to_string(),
+                )
+            })?;
             let report = schema::init_catalog(&target, cli.force)?;
             write_output(format, cli.quiet, &report, stdout, |out| {
                 writeln!(
@@ -251,7 +242,11 @@ fn dispatch(
                 writeln!(
                     out,
                     "Status:  {}",
-                    if report.healthy { "HEALTHY" } else { "ISSUES FOUND" }
+                    if report.healthy {
+                        "HEALTHY"
+                    } else {
+                        "ISSUES FOUND"
+                    }
                 )?;
                 writeln!(
                     out,
@@ -274,8 +269,7 @@ fn dispatch(
                     "Orphans: albums={}, images={}, image_tags={}, child_rows={}",
                     report.orphans.albums_without_root,
                     report.orphans.images_without_album,
-                    report.orphans.image_tags_without_image
-                        + report.orphans.image_tags_without_tag,
+                    report.orphans.image_tags_without_image + report.orphans.image_tags_without_tag,
                     report.orphans.child_rows_without_image,
                 )?;
                 writeln!(
@@ -503,14 +497,15 @@ fn dispatch(
                     for item in &group.items {
                         let root_prefix =
                             format_root_prefix(item.root_label.as_deref(), item.album_root_id);
-                        let location = item.full_path.clone().unwrap_or_else(|| {
-                            match item.album.as_deref() {
-                                Some(album) => {
-                                    format!("{}/{}", album.trim_end_matches('/'), item.name)
-                                }
-                                None => item.name.clone(),
-                            }
-                        });
+                        let location =
+                            item.full_path
+                                .clone()
+                                .unwrap_or_else(|| match item.album.as_deref() {
+                                    Some(album) => {
+                                        format!("{}/{}", album.trim_end_matches('/'), item.name)
+                                    }
+                                    None => item.name.clone(),
+                                });
                         writeln!(
                             out,
                             "  #{}  {}{}  rating={}  pick={}  color={}  tags={}",
@@ -634,7 +629,12 @@ fn dispatch(
                                                     "-".to_string()
                                                 } else {
                                                     arr.iter()
-                                                        .map(|e| e.as_str().map_or_else(|| e.to_string(), str::to_string))
+                                                        .map(|e| {
+                                                            e.as_str().map_or_else(
+                                                                || e.to_string(),
+                                                                str::to_string,
+                                                            )
+                                                        })
                                                         .collect::<Vec<_>>()
                                                         .join(",")
                                                 }

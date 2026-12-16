@@ -47,11 +47,7 @@ pub fn write_ndjson_line<T: Serialize>(
     writeln!(stdout)
 }
 
-pub fn write_ndjson_iter<I, T>(
-    quiet: bool,
-    iter: I,
-    stdout: &mut dyn Write,
-) -> io::Result<()>
+pub fn write_ndjson_iter<I, T>(quiet: bool, iter: I, stdout: &mut dyn Write) -> io::Result<()>
 where
     I: IntoIterator<Item = T>,
     T: Serialize,

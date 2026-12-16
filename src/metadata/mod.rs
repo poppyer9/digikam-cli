@@ -181,7 +181,11 @@ pub fn normalize_exif_datetime(raw: &str) -> Option<String> {
                 .to_string(),
         );
     }
-    for fmt in ["%Y:%m:%d %H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"] {
+    for fmt in [
+        "%Y:%m:%d %H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S",
+    ] {
         if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(trimmed, fmt) {
             return Some(naive.and_utc().format("%Y-%m-%dT%H:%M:%SZ").to_string());
         }

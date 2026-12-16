@@ -39,8 +39,7 @@ pub fn seed_defaults(tx: &Transaction<'_>) -> Result<usize, CliError> {
     ];
 
     {
-        let mut stmt =
-            tx.prepare("INSERT INTO Settings (keyword, value) VALUES (?1, ?2)")?;
+        let mut stmt = tx.prepare("INSERT INTO Settings (keyword, value) VALUES (?1, ?2)")?;
         for (keyword, value) in &settings {
             stmt.execute(params![keyword, value])?;
         }
@@ -59,9 +58,8 @@ pub fn seed_defaults(tx: &Transaction<'_>) -> Result<usize, CliError> {
     let mut seeded = 0usize;
     {
         let mut insert_tag = tx.prepare("INSERT INTO Tags (pid, name) VALUES (?1, ?2)")?;
-        let mut insert_prop = tx.prepare(
-            "INSERT INTO TagProperties (tagid, property, value) VALUES (?1, ?2, '')",
-        )?;
+        let mut insert_prop =
+            tx.prepare("INSERT INTO TagProperties (tagid, property, value) VALUES (?1, ?2, '')")?;
 
         for name in COLOR_LABEL_TAGS.iter().chain(PICK_LABEL_TAGS.iter()) {
             insert_tag.execute(params![root_id, name])?;
