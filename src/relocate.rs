@@ -9,8 +9,8 @@ use crate::oplog::{
     apply_journal_op, commit_and_journal, JournalOp, MutationOptions, MutationReport,
     RelocateRootState,
 };
-use crate::schema::{open_for_write, resolve_album_root_path};
 pub use crate::schema::CaseSensitivity;
+use crate::schema::{open_for_write, resolve_album_root_path};
 
 /// digiKam `CollectionLocation::Type` enum values (`collectionlocation.h`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

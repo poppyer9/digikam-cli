@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use rusqlite::Connection;
 
 use crate::error::CliError;
@@ -12,6 +14,16 @@ pub const UNIQUE_HASH_VERSION: i64 = 3;
 
 pub use ddl::init_catalog;
 pub use guard::{open_for_read, open_for_write, read_schema_info, SchemaInfo};
+
+/// Parse a positive millisecond override from `var`, falling back to `default_ms`.
+pub fn positive_ms_env(var: &str, default_ms: u64) -> Duration {
+    std::env::var(var)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or_else(|| Duration::from_millis(default_ms))
+}
 
 /// digiKam `CollectionLocation::CaseSensitivity` enum values (`collectionlocation.h`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

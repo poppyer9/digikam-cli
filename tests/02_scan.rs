@@ -794,7 +794,8 @@ fn scan_records_digikam_compatible_album_root_case_sensitivity() {
     write_file(&root.join("shot.png"), &minimal_png());
 
     let db_str = db.to_str().unwrap();
-    let (code, stdout, stderr) = run_cli(&["--db", db_str, "--json", "scan", root.to_str().unwrap()]);
+    let (code, stdout, stderr) =
+        run_cli(&["--db", db_str, "--json", "scan", root.to_str().unwrap()]);
     assert_eq!(code, 0, "scan failed: stdout={stdout} stderr={stderr}");
 
     // digiKam CollectionLocation::CaseSensitivity: CaseInsensitive = 1, CaseSensitive = 2
@@ -819,18 +820,42 @@ fn scan_records_digikam_compatible_album_root_case_sensitivity() {
 }
 
 #[cfg(unix)]
-fn write_executable_stub(dir: &Path, name: &str, script: &str) -> std::path::PathBuf {
+fn install_stay_open_exiftool_stub(
+    stub_dir: &Path,
+    spawn_log: Option<&Path>,
+    execute_body: &str,
+) -> std::ffi::OsString {
     use std::os::unix::fs::PermissionsExt;
-    let path = dir.join(name);
+    std::fs::create_dir_all(stub_dir).unwrap();
+    let spawn_line = spawn_log
+        .map(|p| format!("echo \"spawn\" >> \"{}\"\n", p.display()))
+        .unwrap_or_default();
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "-ver" ]; then
+    echo "12.76"
+    exit 0
+fi
+{spawn_line}file=""
+while IFS= read -r line; do
+    case "$line" in
+        -stay_open) IFS= read -r next; [ "$next" = "False" ] && exit 0 ;;
+        -json|-n) ;;
+        -execute*)
+            id="${{line#-execute}}"
+{execute_body}
+            ;;
+        *) file="$line" ;;
+    esac
+done
+"#
+    );
+    let path = stub_dir.join("exiftool");
     std::fs::write(&path, script).unwrap();
     let mut perms = std::fs::metadata(&path).unwrap().permissions();
     perms.set_mode(0o755);
     std::fs::set_permissions(&path, perms).unwrap();
-    path
-}
 
-#[cfg(unix)]
-fn prepended_path(stub_dir: &Path) -> std::ffi::OsString {
     let orig = std::env::var_os("PATH").unwrap_or_default();
     let mut paths = vec![stub_dir.to_path_buf()];
     paths.extend(std::env::split_paths(&orig));
@@ -838,10 +863,7 @@ fn prepended_path(stub_dir: &Path) -> std::ffi::OsString {
 }
 
 #[cfg(unix)]
-fn run_bin_with_env(
-    args: &[&str],
-    envs: &[(&str, &std::ffi::OsStr)],
-) -> std::process::Output {
+fn run_bin_with_env(args: &[&str], envs: &[(&str, &std::ffi::OsStr)]) -> std::process::Output {
     let bin = env!("CARGO_BIN_EXE_digikam-cli");
     let mut cmd = std::process::Command::new(bin);
     cmd.args(args);
@@ -861,26 +883,11 @@ fn stub_exiftool_extracts_raw_video_gps_comments_tags_and_labels() {
     write_file(&root.join("clip.mkv"), b"fake mkv video payload");
 
     let stub_dir = tmp.path().join("bin");
-    std::fs::create_dir_all(&stub_dir).unwrap();
     let spawn_log = tmp.path().join("spawns.log");
-    let script = format!(
-        r#"#!/bin/sh
-if [ "$1" = "-ver" ]; then
-    echo "12.76"
-    exit 0
-fi
-echo "spawn" >> "{spawns}"
-file=""
-while IFS= read -r line; do
-    case "$line" in
-        -stay_open) IFS= read -r next; [ "$next" = "False" ] && exit 0 ;;
-        -json|-n) ;;
-        -execute*)
-            id="${{line#-execute}}"
-            case "$file" in
+    let execute_body = r#"            case "$file" in
                 *photo.cr2)
                     cat <<'JSON'
-[{{
+[{
   "ImageWidth": 6000.0,
   "ImageHeight": "4000",
   "Orientation": 6,
@@ -910,13 +917,13 @@ while IFS= read -r line; do
   "GPSLatitude": 35.0116,
   "GPSLongitude": -135.7681,
   "GPSAltitude": 55.5
-}}]
+}]
 JSON
-                    echo "{{ready$id}}"
+                    echo "{ready$id}"
                     ;;
                 *clip.mkv)
                     cat <<'JSON'
-[{{
+[{
   "ImageWidth": 3840,
   "ImageHeight": 2160,
   "CreateDate": "2026-06-15T10:00:00Z",
@@ -924,20 +931,12 @@ JSON
   "VideoFrameRate": 29.97,
   "CompressorID": "h265",
   "AudioFormat": "aac"
-}}]
+}]
 JSON
-                    echo "{{ready$id}}"
+                    echo "{ready$id}"
                     ;;
-            esac
-            ;;
-        *) file="$line" ;;
-    esac
-done
-"#,
-        spawns = spawn_log.display()
-    );
-    write_executable_stub(&stub_dir, "exiftool", &script);
-    let path_env = prepended_path(&stub_dir);
+            esac"#;
+    let path_env = install_stay_open_exiftool_stub(&stub_dir, Some(&spawn_log), execute_body);
 
     let out = run_bin_with_env(
         &[
@@ -961,7 +960,11 @@ done
 
     // Persistent worker handles both files in a single process spawn
     let spawns = std::fs::read_to_string(&spawn_log).unwrap();
-    assert_eq!(spawns.lines().count(), 1, "expected persistent worker reuse");
+    assert_eq!(
+        spawns.lines().count(),
+        1,
+        "expected persistent worker reuse"
+    );
 
     let conn = Connection::open(&db).unwrap();
     let (photo_id, w, h, rating, fmt): (i64, i64, i64, i64, String) = conn
@@ -982,7 +985,10 @@ done
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .unwrap();
-    assert_eq!((make.as_str(), model.as_str(), lens.as_str(), iso), ("Canon", "EOS R5", "RF 50mm F1.2L", 800));
+    assert_eq!(
+        (make.as_str(), model.as_str(), lens.as_str(), iso),
+        ("Canon", "EOS R5", "RF 50mm F1.2L", 800)
+    );
     assert!((fnum - 1.4).abs() < 1e-6);
 
     let (lat_num, lon_num, alt): (f64, f64, f64) = conn
@@ -997,7 +1003,11 @@ done
     assert!((alt - 55.5).abs() < 1e-4);
 
     let comment_cnt: i64 = conn
-        .query_row("SELECT COUNT(*) FROM ImageComments WHERE imageid = ?1", [photo_id], |r| r.get(0))
+        .query_row(
+            "SELECT COUNT(*) FROM ImageComments WHERE imageid = ?1",
+            [photo_id],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(comment_cnt, 3);
 
@@ -1035,7 +1045,10 @@ done
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .unwrap();
-    assert_eq!((dur.as_str(), fps.as_str(), vcodec.as_str(), acodec.as_str()), ("12345", "29.97", "h265", "aac"));
+    assert_eq!(
+        (dur.as_str(), fps.as_str(), vcodec.as_str(), acodec.as_str()),
+        ("12345", "29.97", "h265", "aac")
+    );
 }
 
 #[cfg(unix)]
@@ -1049,21 +1062,9 @@ fn stub_exiftool_handles_malformed_json_and_unexpected_stdout() {
     }
 
     let stub_dir = tmp.path().join("bin");
-    std::fs::create_dir_all(&stub_dir).unwrap();
     let queries = tmp.path().join("queries.log");
-    let script = format!(
-        r#"#!/bin/sh
-if [ "$1" = "-ver" ]; then
-    echo "12.76"
-    exit 0
-fi
-while IFS= read -r line; do
-    case "$line" in
-        -stay_open) IFS= read -r next; [ "$next" = "False" ] && exit 0 ;;
-        -json|-n) ;;
-        -execute*)
-            id="${{line#-execute}}"
-            echo "q" >> "{queries}"
+    let execute_body = format!(
+        r#"            echo "q" >> "{queries}"
             qnum=$(wc -l < "{queries}" | tr -d ' ')
             if [ "$qnum" -eq 1 ]; then
                 echo "{{corrupt json"
@@ -1074,16 +1075,10 @@ while IFS= read -r line; do
             else
                 echo '[{{"Make":"RecoveredAfterJsonErr"}}]'
             fi
-            echo "{{ready$id}}"
-            ;;
-        *) ;;
-    esac
-done
-"#,
+            echo "{{ready$id}}""#,
         queries = queries.display()
     );
-    write_executable_stub(&stub_dir, "exiftool", &script);
-    let path_env = prepended_path(&stub_dir);
+    let path_env = install_stay_open_exiftool_stub(&stub_dir, None, &execute_body);
 
     // 1. --exiftool-only fails cleanly with structured JSON error and rolls back all items
     let fail_out = run_bin_with_env(
@@ -1099,7 +1094,10 @@ done
         ],
         &[("PATH", &path_env)],
     );
-    assert!(!fail_out.status.success(), "--exiftool-only must abort on malformed JSON");
+    assert!(
+        !fail_out.status.success(),
+        "--exiftool-only must abort on malformed JSON"
+    );
     let err_stderr = String::from_utf8_lossy(&fail_out.stderr);
     let err_json: Value = serde_json::from_str(err_stderr.trim()).unwrap();
     assert_eq!(err_json["code"], "INTERNAL_ERROR");
@@ -1115,7 +1113,10 @@ done
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM Images", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(count, 0, "failed --exiftool-only scan must leave 0 partial rows");
+        assert_eq!(
+            count, 0,
+            "failed --exiftool-only scan must leave 0 partial rows"
+        );
     }
 
     // Reset query counter and test default mode (degrades gracefully with warning & recovers)
@@ -1138,7 +1139,10 @@ done
     let report: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(report["items_added"], 4);
     assert_eq!(report["warnings"], 1, "stderr={stderr}");
-    assert!(stderr.contains("Invalid exiftool JSON output"), "stderr={stderr}");
+    assert!(
+        stderr.contains("Invalid exiftool JSON output"),
+        "stderr={stderr}"
+    );
 
     let conn = Connection::open(&db).unwrap();
     let recovered: i64 = conn
@@ -1162,40 +1166,20 @@ fn stub_exiftool_mid_batch_crash_respawns_and_continues() {
     }
 
     let stub_dir = tmp.path().join("bin");
-    std::fs::create_dir_all(&stub_dir).unwrap();
     let spawns = tmp.path().join("spawns.log");
     let queries = tmp.path().join("queries.log");
-    let script = format!(
-        r#"#!/bin/sh
-if [ "$1" = "-ver" ]; then
-    echo "12.76"
-    exit 0
-fi
-echo "spawn" >> "{spawns}"
-while IFS= read -r line; do
-    case "$line" in
-        -stay_open) IFS= read -r next; [ "$next" = "False" ] && exit 0 ;;
-        -json|-n) ;;
-        -execute*)
-            id="${{line#-execute}}"
-            echo "q" >> "{queries}"
+    let execute_body = format!(
+        r#"            echo "q" >> "{queries}"
             qnum=$(wc -l < "{queries}" | tr -d ' ')
             if [ "$qnum" -eq 2 ]; then
                 # Crash mid-batch without emitting sentinel
                 exit 42
             fi
             echo "[{{\"Make\":\"Make$qnum\"}}]"
-            echo "{{ready$id}}"
-            ;;
-        *) ;;
-    esac
-done
-"#,
-        spawns = spawns.display(),
+            echo "{{ready$id}}""#,
         queries = queries.display()
     );
-    write_executable_stub(&stub_dir, "exiftool", &script);
-    let path_env = prepended_path(&stub_dir);
+    let path_env = install_stay_open_exiftool_stub(&stub_dir, Some(&spawns), &execute_body);
 
     let out = run_bin_with_env(
         &[
@@ -1221,7 +1205,10 @@ done
     );
 
     let spawn_count = std::fs::read_to_string(&spawns).unwrap().lines().count();
-    assert_eq!(spawn_count, 2, "expected fresh worker spawn after mid-batch crash");
+    assert_eq!(
+        spawn_count, 2,
+        "expected fresh worker spawn after mid-batch crash"
+    );
 
     let conn = Connection::open(&db).unwrap();
     let mut makes: Vec<String> = {
@@ -1262,24 +1249,10 @@ fn stub_exiftool_timeout_kills_hung_worker_and_recovers_on_next_item() {
     write_file(&root.join("02_fast.cr2"), b"fake raw 2");
 
     let stub_dir = tmp.path().join("bin");
-    std::fs::create_dir_all(&stub_dir).unwrap();
     let state_file = tmp.path().join("invocations.log");
     let query_file = tmp.path().join("queries.log");
-    let script = format!(
-        r#"#!/bin/sh
-if [ "$1" = "-ver" ]; then
-    echo "12.76"
-    exit 0
-fi
-echo "spawn" >> "{state}"
-id=""
-while IFS= read -r line; do
-    case "$line" in
-        -stay_open) IFS= read -r next; [ "$next" = "False" ] && exit 0 ;;
-        -json|-n) ;;
-        -execute*)
-            id="${{line#-execute}}"
-            echo "q" >> "{queries}"
+    let execute_body = format!(
+        r#"            echo "q" >> "{queries}"
             qnum=$(wc -l < "{queries}" | tr -d ' ')
             if [ "$qnum" -eq 1 ]; then
                 sleep 3
@@ -1288,17 +1261,10 @@ while IFS= read -r line; do
             else
                 echo '[{{"Make":"RecoveredCam","Model":"M2","ImageWidth":4000,"ImageHeight":3000}}]'
                 echo "{{ready$id}}"
-            fi
-            ;;
-        *) ;;
-    esac
-done
-"#,
-        state = state_file.display(),
+            fi"#,
         queries = query_file.display()
     );
-    write_executable_stub(&stub_dir, "exiftool", &script);
-    let path_env = prepended_path(&stub_dir);
+    let path_env = install_stay_open_exiftool_stub(&stub_dir, Some(&state_file), &execute_body);
 
     let start = std::time::Instant::now();
     let out = run_bin_with_env(
@@ -1313,7 +1279,10 @@ done
         ],
         &[
             ("PATH", &path_env),
-            ("DIGIKAM_CLI_EXIFTOOL_TIMEOUT_MS", std::ffi::OsStr::new("200")),
+            (
+                "DIGIKAM_CLI_EXIFTOOL_TIMEOUT_MS",
+                std::ffi::OsStr::new("200"),
+            ),
         ],
     );
     let elapsed = start.elapsed();

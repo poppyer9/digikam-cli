@@ -359,12 +359,12 @@ fn readonly_db_file_and_readonly_db_dir_abort_cleanly_without_corruption() {
 
 #[cfg(unix)]
 #[test]
-fn readonly_and_unreadable_media_directories_abort_cleanly() {
+fn readonly_and_unreadable_albums_abort_cleanly() {
     let (_tmp, db, root, item_id) = setup_scanned_catalog();
     let db_str = db.to_str().unwrap();
     let oplog_path = PathBuf::from(format!("{db_str}.oplog.jsonl"));
 
-    // 1. Read-only destination album directory blocks `move` at pre-flight
+    // 1. Read-only destination Album blocks `move` at pre-flight
     let album_b = root.join("album_b");
     fs::set_permissions(&album_b, PermissionsExt::from_mode(0o555)).unwrap();
     let ro_move = run_bin(
@@ -386,16 +386,16 @@ fn readonly_and_unreadable_media_directories_abort_cleanly() {
     assert!(root.join("album_a/shot.png").is_file());
     assert!(!oplog_path.exists());
 
-    // 2. Unreadable subdirectory (0o000) aborts `scan` before BEGIN IMMEDIATE with zero partial rows
-    let locked_dir = root.join("locked_album");
-    fs::create_dir_all(&locked_dir).unwrap();
-    fs::write(locked_dir.join("hidden.png"), minimal_png()).unwrap();
-    fs::set_permissions(&locked_dir, PermissionsExt::from_mode(0o000)).unwrap();
+    // 2. Unreadable Album (0o000) aborts `scan` before BEGIN IMMEDIATE with zero partial rows
+    let locked_album = root.join("locked_album");
+    fs::create_dir_all(&locked_album).unwrap();
+    fs::write(locked_album.join("hidden.png"), minimal_png()).unwrap();
+    fs::set_permissions(&locked_album, PermissionsExt::from_mode(0o000)).unwrap();
     let walk_fail = run_bin(
         &["--db", db_str, "--json", "scan", root.to_str().unwrap()],
         &[],
     );
-    fs::set_permissions(&locked_dir, PermissionsExt::from_mode(0o755)).unwrap();
+    fs::set_permissions(&locked_album, PermissionsExt::from_mode(0o755)).unwrap();
     assert!(!walk_fail.status.success());
     let walk_err: Value = serde_json::from_slice(&walk_fail.stderr).unwrap();
     assert_eq!(walk_err["code"], "INTERNAL_ERROR");

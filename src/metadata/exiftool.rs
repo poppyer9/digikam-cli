@@ -9,19 +9,13 @@ use serde_json::Value;
 
 use crate::error::CliError;
 use crate::metadata::xmp::clean_tag_path;
-use crate::metadata::{format_gps_dms_string, normalize_exif_datetime, ExtractedMetadata, MetadataFallback};
+use crate::metadata::{
+    format_gps_dms_string, normalize_exif_datetime, ExtractedMetadata, MetadataFallback,
+};
+use crate::schema::positive_ms_env;
 
-const DEFAULT_TIMEOUT_SECS: u64 = 30;
+const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const EXIFTOOL_TIMEOUT_ENV: &str = "DIGIKAM_CLI_EXIFTOOL_TIMEOUT_MS";
-
-fn timeout_from_env() -> Duration {
-    std::env::var(EXIFTOOL_TIMEOUT_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&ms| ms > 0)
-        .map(Duration::from_millis)
-        .unwrap_or_else(|| Duration::from_secs(DEFAULT_TIMEOUT_SECS))
-}
 
 fn format_timeout(d: Duration) -> String {
     if d.subsec_millis() == 0 && d.as_secs() > 0 {
@@ -67,7 +61,8 @@ impl WorkerProcess {
                 line.clear();
                 match reader.read_line(&mut line) {
                     Ok(0) => {
-                        let _ = tx.send(Err("exiftool process terminated unexpectedly".to_string()));
+                        let _ =
+                            tx.send(Err("exiftool process terminated unexpectedly".to_string()));
                         break;
                     }
                     Ok(_) => {
@@ -183,19 +178,13 @@ pub struct ExifToolWorker {
     timeout: Duration,
 }
 
-impl ExifToolWorker {
-    pub fn with_timeout(timeout: Duration) -> Self {
+impl Default for ExifToolWorker {
+    fn default() -> Self {
         Self {
             available: OnceLock::new(),
             proc: Mutex::new(None),
-            timeout,
+            timeout: positive_ms_env(EXIFTOOL_TIMEOUT_ENV, DEFAULT_TIMEOUT_MS),
         }
-    }
-}
-
-impl Default for ExifToolWorker {
-    fn default() -> Self {
-        Self::with_timeout(timeout_from_env())
     }
 }
 
