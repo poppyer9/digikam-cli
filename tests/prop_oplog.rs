@@ -231,7 +231,14 @@ fn take_snapshot(db_path: &Path, root_dir: &Path) -> Result<CatalogSnapshot, Tes
     })
 }
 
-fn setup_library() -> (TempDir, PathBuf, PathBuf, Vec<i64>) {
+struct TestLibrary {
+    _tmp: TempDir,
+    db_path: PathBuf,
+    root_dir: PathBuf,
+    item_ids: Vec<i64>,
+}
+
+fn setup_library() -> TestLibrary {
     let tmp = TempDir::new().unwrap();
     let db_path = tmp.path().join("digikam4.db");
     let root_dir = tmp.path().join("photos");
@@ -289,7 +296,7 @@ fn setup_library() -> (TempDir, PathBuf, PathBuf, Vec<i64>) {
     .unwrap();
 
     let conn = Connection::open(&db_path).unwrap();
-    let ids = ["a.png", "b.png", "c.png", "d.png"]
+    let item_ids = ["a.png", "b.png", "c.png", "d.png"]
         .iter()
         .map(|name| {
             conn.query_row("SELECT id FROM Images WHERE name = ?1", [name], |r| {
@@ -298,7 +305,12 @@ fn setup_library() -> (TempDir, PathBuf, PathBuf, Vec<i64>) {
             .unwrap()
         })
         .collect();
-    (tmp, db_path, root_dir, ids)
+    TestLibrary {
+        _tmp: tmp,
+        db_path,
+        root_dir,
+        item_ids,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -359,7 +371,9 @@ const TAG_PATHS: &[&str] = &[
 ];
 const TAG_NAMES: &[&str] = &["Renamed1", "Renamed2", "Renamed3", "KyotoOld"];
 const ALBUMS: &[&str] = &["/2026", "/archive", "/Trash", "/2026/picked"];
-const FILE_NAMES: &[&str] = &["a.png", "b.png", "c.png", "d.png", "x1.png", "x2.png"];
+const FILE_NAMES: &[&str] = &[
+    "a.png", "b.png", "c.png", "d.png", "x1.png", "x2.png", "x3.png",
+];
 
 fn pick_strategy() -> impl Strategy<Value = Option<PickLabelFilter>> {
     prop_oneof![
@@ -393,6 +407,210 @@ fn caption_strategy() -> impl Strategy<Value = String> {
         Just("Sunset in Kyoto 🌸".to_string()),
         Just("Line1\nLine2 \"quoted\" & <xml>".to_string()),
         "[a-zA-Z0-9 _-]{1,20}",
+    ]
+}
+
+fn non_empty_caption_strategy() -> impl Strategy<Value = String> {
+    prop_oneof![
+        Just("Sunset in Kyoto 🌸".to_string()),
+        Just("Line1\nLine2 \"quoted\" & <xml>".to_string()),
+        "[a-zA-Z0-9 _-]{1,20}".prop_filter("must differ from initial caption", |s| s != "Init A"),
+    ]
+}
+
+fn non_empty_pick_strategy() -> impl Strategy<Value = PickLabelFilter> {
+    prop_oneof![
+        Just(PickLabelFilter::Rejected),
+        Just(PickLabelFilter::Pending),
+        Just(PickLabelFilter::Accepted),
+    ]
+}
+
+fn non_empty_color_strategy() -> impl Strategy<Value = ColorLabelFilter> {
+    prop_oneof![
+        Just(ColorLabelFilter::Red),
+        Just(ColorLabelFilter::Orange),
+        Just(ColorLabelFilter::Yellow),
+        Just(ColorLabelFilter::Green),
+        Just(ColorLabelFilter::Blue),
+        Just(ColorLabelFilter::Magenta),
+        Just(ColorLabelFilter::Gray),
+        Just(ColorLabelFilter::Black),
+        Just(ColorLabelFilter::White),
+    ]
+}
+
+fn non_noop_step_op_strategy(step_idx: usize) -> impl Strategy<Value = JournalBatchOp> {
+    let target_item = match step_idx {
+        0 => 1usize,
+        1 => 3usize,
+        _ => 2usize,
+    };
+    let target_mask = 1u8 << target_item;
+    let rating_strategy = if target_item == 2 {
+        (0i64..=4).boxed()
+    } else {
+        (0i64..=5).boxed()
+    };
+    let label_strategy = if target_item == 2 {
+        prop_oneof![
+            Just(PickLabelFilter::Rejected),
+            Just(PickLabelFilter::Pending),
+        ]
+        .prop_map(move |pick| JournalBatchOp::Label {
+            pick: Some(pick),
+            color: None,
+            item_mask: target_mask,
+        })
+        .boxed()
+    } else {
+        (
+            prop_oneof![Just(None), non_empty_pick_strategy().prop_map(Some)],
+            prop_oneof![Just(None), non_empty_color_strategy().prop_map(Some)],
+        )
+            .prop_map(move |(pick, color)| {
+                let pick = if pick.is_none() && color.is_none() {
+                    Some(PickLabelFilter::Accepted)
+                } else {
+                    pick
+                };
+                JournalBatchOp::Label {
+                    pick,
+                    color,
+                    item_mask: target_mask,
+                }
+            })
+            .boxed()
+    };
+
+    let tag_range = match step_idx {
+        0 => 0usize..2,
+        1 => 2usize..4,
+        _ => 4usize..6,
+    };
+    let move_op = match step_idx {
+        0 => (1usize..=2)
+            .prop_map(|album_idx| JournalBatchOp::Move {
+                item_mask: 0b0001,
+                album_idx,
+            })
+            .boxed(),
+        1 => Just(JournalBatchOp::Move {
+            item_mask: 0b0010,
+            album_idx: 3,
+        })
+        .boxed(),
+        _ => (1usize..=2)
+            .prop_map(|album_idx| JournalBatchOp::Move {
+                item_mask: 0b0100,
+                album_idx,
+            })
+            .boxed(),
+    };
+    let rename_single_op = Just(JournalBatchOp::RenameSingle {
+        item_idx: step_idx,
+        name_idx: 4 + step_idx,
+    });
+    let rename_swap_op =
+        (0usize..4, 1usize..4).prop_map(|(item_a, offset)| JournalBatchOp::RenameSwap {
+            item_a,
+            item_b: (item_a + offset) % 4,
+        });
+
+    if step_idx == 0 {
+        prop_oneof![
+            rating_strategy.prop_map(move |rating| JournalBatchOp::Rate {
+                rating,
+                item_mask: target_mask,
+            }),
+            label_strategy,
+            non_empty_caption_strategy().prop_map(move |text| JournalBatchOp::Caption {
+                text,
+                item_mask: target_mask,
+            }),
+            tag_range
+                .clone()
+                .prop_map(|path_idx| JournalBatchOp::TagCreate { path_idx }),
+            (tag_range, 1u8..16).prop_map(|(path_idx, item_mask)| JournalBatchOp::TagAdd {
+                path_idx,
+                item_mask,
+            }),
+            prop_oneof![
+                Just(JournalBatchOp::TagRemove {
+                    tag_choice: 3,
+                    item_mask: 0b0001,
+                }),
+                Just(JournalBatchOp::TagRemove {
+                    tag_choice: 1,
+                    item_mask: 0b0100,
+                }),
+            ],
+            (0usize..4, 0usize..TAG_NAMES.len()).prop_map(|(tag_choice, new_name_idx)| {
+                JournalBatchOp::TagRename {
+                    tag_choice,
+                    new_name_idx,
+                }
+            }),
+            prop_oneof![
+                Just(JournalBatchOp::TagMove {
+                    tag_choice: 3,
+                    under_choice: 0,
+                }),
+                Just(JournalBatchOp::TagMove {
+                    tag_choice: 3,
+                    under_choice: 2,
+                }),
+                Just(JournalBatchOp::TagMove {
+                    tag_choice: 1,
+                    under_choice: 0,
+                }),
+                Just(JournalBatchOp::TagMove {
+                    tag_choice: 1,
+                    under_choice: 4,
+                }),
+            ],
+            move_op,
+            rename_single_op,
+            rename_swap_op,
+        ]
+        .boxed()
+    } else {
+        prop_oneof![
+            rating_strategy.prop_map(move |rating| JournalBatchOp::Rate {
+                rating,
+                item_mask: target_mask,
+            }),
+            label_strategy,
+            non_empty_caption_strategy().prop_map(move |text| JournalBatchOp::Caption {
+                text,
+                item_mask: target_mask,
+            }),
+            tag_range
+                .clone()
+                .prop_map(|path_idx| JournalBatchOp::TagCreate { path_idx }),
+            tag_range.prop_map(move |path_idx| JournalBatchOp::TagAdd {
+                path_idx,
+                item_mask: target_mask,
+            }),
+            move_op,
+            rename_single_op,
+            rename_swap_op,
+        ]
+        .boxed()
+    }
+}
+
+fn non_noop_batch_vec_strategy() -> impl Strategy<Value = Vec<JournalBatchOp>> {
+    prop_oneof![
+        non_noop_step_op_strategy(0).prop_map(|op0| vec![op0]),
+        (non_noop_step_op_strategy(0), non_noop_step_op_strategy(1))
+            .prop_map(|(op0, op1)| vec![op0, op1]),
+        (
+            non_noop_step_op_strategy(0),
+            non_noop_step_op_strategy(1),
+            non_noop_step_op_strategy(2),
+        )
+            .prop_map(|(op0, op1, op2)| vec![op0, op1, op2]),
     ]
 }
 
@@ -630,35 +848,35 @@ proptest! {
     fn prop_oplog_batch_apply_and_full_undo_restores_exact_state(
         ops in prop::collection::vec(batch_op_strategy(), 1..=8),
     ) {
-        let (_tmp, db_path, root_dir, ids) = setup_library();
-        let oplog_path = resolve_oplog_path(&db_path, None);
+        let lib = setup_library();
+        let oplog_path = resolve_oplog_path(&lib.db_path, None);
         let mut sink = std::io::sink();
 
-        let s0 = take_snapshot(&db_path, &root_dir)?;
+        let s0 = take_snapshot(&lib.db_path, &lib.root_dir)?;
         let mut snapshots = vec![s0.clone()];
         let mut committed_tx_ids = Vec::new();
 
         for op in &ops {
             let before = snapshots.last().unwrap().clone();
-            if let Some(tx_id) = apply_batch_op(&db_path, &ids, op) {
-                let after = take_snapshot(&db_path, &root_dir)?;
+            if let Some(tx_id) = apply_batch_op(&lib.db_path, &lib.item_ids, op) {
+                let after = take_snapshot(&lib.db_path, &lib.root_dir)?;
                 snapshots.push(after);
                 committed_tx_ids.push(tx_id);
             } else {
                 // Failed or no-op batch must leave state completely unchanged.
-                let still = take_snapshot(&db_path, &root_dir)?;
+                let still = take_snapshot(&lib.db_path, &lib.root_dir)?;
                 prop_assert_eq!(still, before);
             }
         }
 
         // Unwind entire stack via undo --last and verify exact intermediate + initial states.
         for expected_tx in committed_tx_ids.iter().rev() {
-            let report = run_undo(&db_path, None, true, &MutationOptions::default(), &mut sink)
+            let report = run_undo(&lib.db_path, None, true, &MutationOptions::default(), &mut sink)
                 .map_err(|e| TestCaseError::fail(format!("undo --last failed: {e}")))?;
             prop_assert!(report.committed);
             let undo_tx = report.tx_id.unwrap();
             snapshots.pop();
-            let current = take_snapshot(&db_path, &root_dir)?;
+            let current = take_snapshot(&lib.db_path, &lib.root_dir)?;
             prop_assert_eq!(&current, snapshots.last().unwrap());
 
             let journal = read_journal(&oplog_path).unwrap();
@@ -670,48 +888,109 @@ proptest! {
         prop_assert_eq!(&snapshots[0], &s0);
 
         // No further undoable tx remains.
-        prop_assert!(run_undo(&db_path, None, true, &MutationOptions::default(), &mut sink).is_err());
+        prop_assert!(run_undo(&lib.db_path, None, true, &MutationOptions::default(), &mut sink).is_err());
     }
 
     #[test]
     fn prop_oplog_undo_of_undo_reinstates_and_re_undoes(
-        op in batch_op_strategy(),
+        op in non_noop_step_op_strategy(0),
     ) {
-        let (_tmp, db_path, root_dir, ids) = setup_library();
-        let oplog_path = resolve_oplog_path(&db_path, None);
+        let lib = setup_library();
+        let oplog_path = resolve_oplog_path(&lib.db_path, None);
         let mut sink = std::io::sink();
         let opts = MutationOptions::default();
 
-        let s0 = take_snapshot(&db_path, &root_dir)?;
-        let Some(tx1) = apply_batch_op(&db_path, &ids, &op) else {
-            return Ok(());
-        };
-        let s1 = take_snapshot(&db_path, &root_dir)?;
+        let initial_snapshot = take_snapshot(&lib.db_path, &lib.root_dir)?;
+        let maybe_tx_id = apply_batch_op(&lib.db_path, &lib.item_ids, &op);
+        prop_assert!(maybe_tx_id.is_some(), "generated non-noop op {:?} must commit", op);
+        let tx_id = maybe_tx_id.unwrap();
+        let post_apply_snapshot = take_snapshot(&lib.db_path, &lib.root_dir)?;
 
-        // 1. Undo tx1 -> S0; double-undo of tx1 must be rejected.
-        let u1_rep = run_undo(&db_path, Some(&tx1), false, &opts, &mut sink).unwrap();
-        let u1 = u1_rep.tx_id.unwrap();
-        prop_assert_eq!(take_snapshot(&db_path, &root_dir)?, s0.clone());
-        prop_assert!(run_undo(&db_path, Some(&tx1), false, &opts, &mut sink).is_err());
+        // 1. Undo tx_id -> initial_snapshot; double-undo of tx_id must be rejected.
+        let undo_report = run_undo(&lib.db_path, Some(&tx_id), false, &opts, &mut sink).unwrap();
+        let undo_tx_id = undo_report.tx_id.unwrap();
+        prop_assert_eq!(take_snapshot(&lib.db_path, &lib.root_dir)?, initial_snapshot.clone());
+        prop_assert!(run_undo(&lib.db_path, Some(&tx_id), false, &opts, &mut sink).is_err());
 
-        // 2. Undo u1 (redo!) -> S1; tx1 must be reinstated (reverted_by == None).
-        let u2_rep = run_undo(&db_path, Some(&u1), false, &opts, &mut sink).unwrap();
-        let u2 = u2_rep.tx_id.unwrap();
-        prop_assert_eq!(take_snapshot(&db_path, &root_dir)?, s1);
+        // 2. Undo undo_tx_id (redo!) -> post_apply_snapshot; tx_id must be reinstated (reverted_by == None).
+        let redo_report = run_undo(&lib.db_path, Some(&undo_tx_id), false, &opts, &mut sink).unwrap();
+        let redo_tx_id = redo_report.tx_id.unwrap();
+        prop_assert_eq!(take_snapshot(&lib.db_path, &lib.root_dir)?, post_apply_snapshot);
 
-        let journal = read_journal(&oplog_path).unwrap();
-        let tx1_entry = journal.iter().find(|e| e.tx_id == tx1).unwrap();
-        let u1_entry = journal.iter().find(|e| e.tx_id == u1).unwrap();
-        prop_assert_eq!(tx1_entry.reverted_by.as_deref(), None);
-        prop_assert_eq!(u1_entry.reverted_by.as_deref(), Some(u2.as_str()));
+        let journal_after_redo = read_journal(&oplog_path).unwrap();
+        let tx_entry_after_redo = journal_after_redo.iter().find(|e| e.tx_id == tx_id).unwrap();
+        let undo_entry_after_redo = journal_after_redo.iter().find(|e| e.tx_id == undo_tx_id).unwrap();
+        prop_assert_eq!(tx_entry_after_redo.reverted_by.as_deref(), None);
+        prop_assert_eq!(undo_entry_after_redo.reverted_by.as_deref(), Some(redo_tx_id.as_str()));
 
-        // 3. `undo --last` picks reinstated tx1 and restores S0 cleanly.
-        let u3_rep = run_undo(&db_path, None, true, &opts, &mut sink).unwrap();
-        let u3 = u3_rep.tx_id.unwrap();
-        prop_assert_eq!(take_snapshot(&db_path, &root_dir)?, s0);
-        let journal2 = read_journal(&oplog_path).unwrap();
-        let tx1_entry2 = journal2.iter().find(|e| e.tx_id == tx1).unwrap();
-        prop_assert_eq!(tx1_entry2.reverted_by.as_deref(), Some(u3.as_str()));
+        // 3. `undo --last` picks reinstated tx_id and restores initial_snapshot cleanly.
+        let reundo_report = run_undo(&lib.db_path, None, true, &opts, &mut sink).unwrap();
+        let reundo_tx_id = reundo_report.tx_id.unwrap();
+        prop_assert_eq!(take_snapshot(&lib.db_path, &lib.root_dir)?, initial_snapshot);
+        let journal_after_reundo = read_journal(&oplog_path).unwrap();
+        let tx_entry_after_reundo = journal_after_reundo.iter().find(|e| e.tx_id == tx_id).unwrap();
+        prop_assert_eq!(tx_entry_after_reundo.reverted_by.as_deref(), Some(reundo_tx_id.as_str()));
+    }
+
+    #[test]
+    fn prop_oplog_multi_batch_undo_of_undo_reinstates_and_re_undoes(
+        ops in non_noop_batch_vec_strategy(),
+    ) {
+        let lib = setup_library();
+        let oplog_path = resolve_oplog_path(&lib.db_path, None);
+        let mut sink = std::io::sink();
+        let opts = MutationOptions::default();
+
+        let initial_snapshot = take_snapshot(&lib.db_path, &lib.root_dir)?;
+        let mut snapshots = vec![initial_snapshot.clone()];
+        let mut tx_ids = Vec::with_capacity(ops.len());
+
+        for op in &ops {
+            let maybe_tx_id = apply_batch_op(&lib.db_path, &lib.item_ids, op);
+            prop_assert!(maybe_tx_id.is_some(), "generated non-noop op {:?} must commit", op);
+            tx_ids.push(maybe_tx_id.unwrap());
+            snapshots.push(take_snapshot(&lib.db_path, &lib.root_dir)?);
+        }
+
+        // 1. Unwind the whole batch stack via `undo --last`; double-undo must fail.
+        let mut undo_tx_ids = Vec::with_capacity(tx_ids.len());
+        for idx in (0..tx_ids.len()).rev() {
+            let undo_report = run_undo(&lib.db_path, None, true, &opts, &mut sink).unwrap();
+            let undo_tx_id = undo_report.tx_id.unwrap();
+            prop_assert_eq!(take_snapshot(&lib.db_path, &lib.root_dir)?, snapshots[idx].clone());
+            prop_assert!(run_undo(&lib.db_path, Some(&tx_ids[idx]), false, &opts, &mut sink).is_err());
+
+            let journal = read_journal(&oplog_path).unwrap();
+            let entry = journal.iter().find(|e| e.tx_id == tx_ids[idx]).unwrap();
+            prop_assert_eq!(entry.reverted_by.as_deref(), Some(undo_tx_id.as_str()));
+            undo_tx_ids.push(undo_tx_id);
+        }
+
+        // 2. Undo each undo entry in chronological order (redo!) to reinstate the entire batch.
+        for (idx, undo_tx_id) in undo_tx_ids.iter().rev().enumerate() {
+            let redo_report = run_undo(&lib.db_path, Some(undo_tx_id), false, &opts, &mut sink).unwrap();
+            let redo_tx_id = redo_report.tx_id.unwrap();
+            prop_assert_eq!(take_snapshot(&lib.db_path, &lib.root_dir)?, snapshots[idx + 1].clone());
+
+            let journal = read_journal(&oplog_path).unwrap();
+            let reinstated_entry = journal.iter().find(|e| e.tx_id == tx_ids[idx]).unwrap();
+            let undo_entry = journal.iter().find(|e| e.tx_id == *undo_tx_id).unwrap();
+            prop_assert_eq!(reinstated_entry.reverted_by.as_deref(), None);
+            prop_assert_eq!(undo_entry.reverted_by.as_deref(), Some(redo_tx_id.as_str()));
+        }
+
+        // 3. Unwind again via `undo --last` to confirm all reinstated batches re-undo cleanly.
+        for idx in (0..tx_ids.len()).rev() {
+            let reundo_report = run_undo(&lib.db_path, None, true, &opts, &mut sink).unwrap();
+            let reundo_tx_id = reundo_report.tx_id.unwrap();
+            prop_assert_eq!(take_snapshot(&lib.db_path, &lib.root_dir)?, snapshots[idx].clone());
+
+            let journal = read_journal(&oplog_path).unwrap();
+            let entry = journal.iter().find(|e| e.tx_id == tx_ids[idx]).unwrap();
+            prop_assert_eq!(entry.reverted_by.as_deref(), Some(reundo_tx_id.as_str()));
+        }
+
+        prop_assert!(run_undo(&lib.db_path, None, true, &opts, &mut sink).is_err());
     }
 
     #[test]
@@ -719,86 +998,86 @@ proptest! {
         scenario in conflict_scenario_strategy(),
         suffix in "[a-z]{1,4}",
     ) {
-        let (_tmp, db_path, root_dir, ids) = setup_library();
-        let oplog_path = resolve_oplog_path(&db_path, None);
+        let lib = setup_library();
+        let oplog_path = resolve_oplog_path(&lib.db_path, None);
         let mut sink = std::io::sink();
         let opts = MutationOptions::default();
 
         let tx1 = match scenario {
             ConflictScenario::TagCreateThenChild => {
                 let p = format!("Root_{suffix}");
-                let t1 = mutate_tag_create(&db_path, &p, &opts, &mut sink)
+                let t1 = mutate_tag_create(&lib.db_path, &p, &opts, &mut sink)
                     .unwrap()
                     .tx_id
                     .unwrap();
-                mutate_tag_create(&db_path, &format!("{p}/Child"), &opts, &mut sink).unwrap();
+                mutate_tag_create(&lib.db_path, &format!("{p}/Child"), &opts, &mut sink).unwrap();
                 t1
             }
             ConflictScenario::TagCreateThenTagAdd => {
                 let p = format!("Root_{suffix}");
-                let t1 = mutate_tag_create(&db_path, &p, &opts, &mut sink)
+                let t1 = mutate_tag_create(&lib.db_path, &p, &opts, &mut sink)
                     .unwrap()
                     .tx_id
                     .unwrap();
-                mutate_tag_add(&db_path, &p, &[ids[0]], &opts, &mut sink).unwrap();
+                mutate_tag_add(&lib.db_path, &p, &[lib.item_ids[0]], &opts, &mut sink).unwrap();
                 t1
             }
             ConflictScenario::TagRenameThenOccupyOldName => {
                 let p = format!("Orig_{suffix}");
-                mutate_tag_create(&db_path, &p, &opts, &mut sink).unwrap();
-                let t1 = mutate_tag_rename(&db_path, &p, &format!("New_{suffix}"), &opts, &mut sink)
+                mutate_tag_create(&lib.db_path, &p, &opts, &mut sink).unwrap();
+                let t1 = mutate_tag_rename(&lib.db_path, &p, &format!("New_{suffix}"), &opts, &mut sink)
                     .unwrap()
                     .tx_id
                     .unwrap();
-                mutate_tag_create(&db_path, &p, &opts, &mut sink).unwrap();
+                mutate_tag_create(&lib.db_path, &p, &opts, &mut sink).unwrap();
                 t1
             }
             ConflictScenario::TagMoveThenOccupyOldPath => {
                 let pa = format!("ParA_{suffix}");
                 let pb = format!("ParB_{suffix}");
                 let leaf = format!("Leaf_{suffix}");
-                mutate_tag_create(&db_path, &format!("{pa}/{leaf}"), &opts, &mut sink).unwrap();
-                mutate_tag_create(&db_path, &pb, &opts, &mut sink).unwrap();
-                let t1 = mutate_tag_move(&db_path, &format!("{pa}/{leaf}"), &pb, &opts, &mut sink)
+                mutate_tag_create(&lib.db_path, &format!("{pa}/{leaf}"), &opts, &mut sink).unwrap();
+                mutate_tag_create(&lib.db_path, &pb, &opts, &mut sink).unwrap();
+                let t1 = mutate_tag_move(&lib.db_path, &format!("{pa}/{leaf}"), &pb, &opts, &mut sink)
                     .unwrap()
                     .tx_id
                     .unwrap();
-                mutate_tag_create(&db_path, &format!("{pa}/{leaf}"), &opts, &mut sink).unwrap();
+                mutate_tag_create(&lib.db_path, &format!("{pa}/{leaf}"), &opts, &mut sink).unwrap();
                 t1
             }
             ConflictScenario::TagMoveThenInvertParentCycle => {
                 let parent = format!("Parent_{suffix}");
                 let child = format!("Child_{suffix}");
-                mutate_tag_create(&db_path, &format!("{parent}/{child}"), &opts, &mut sink).unwrap();
-                let t1 = mutate_tag_move(&db_path, &format!("{parent}/{child}"), "/", &opts, &mut sink)
+                mutate_tag_create(&lib.db_path, &format!("{parent}/{child}"), &opts, &mut sink).unwrap();
+                let t1 = mutate_tag_move(&lib.db_path, &format!("{parent}/{child}"), "/", &opts, &mut sink)
                     .unwrap()
                     .tx_id
                     .unwrap();
-                mutate_tag_move(&db_path, &parent, &child, &opts, &mut sink).unwrap();
+                mutate_tag_move(&lib.db_path, &parent, &child, &opts, &mut sink).unwrap();
                 t1
             }
             ConflictScenario::MoveItemThenMoveAgain => {
-                let t1 = mutate_move_to(&db_path, "/archive", &[ids[0]], true, &opts, &mut sink)
+                let t1 = mutate_move_to(&lib.db_path, "/archive", &[lib.item_ids[0]], true, &opts, &mut sink)
                     .unwrap()
                     .tx_id
                     .unwrap();
-                mutate_move_to(&db_path, "/Trash", &[ids[0]], true, &opts, &mut sink).unwrap();
+                mutate_move_to(&lib.db_path, "/Trash", &[lib.item_ids[0]], true, &opts, &mut sink).unwrap();
                 t1
             }
             ConflictScenario::RenameItemThenOccupyOldName => {
-                let t1 = mutate_rename_single(&db_path, ids[0], "temp_a.png", &opts, &mut sink)
+                let t1 = mutate_rename_single(&lib.db_path, lib.item_ids[0], "temp_a.png", &opts, &mut sink)
                     .unwrap()
                     .tx_id
                     .unwrap();
-                mutate_rename_single(&db_path, ids[1], "a.png", &opts, &mut sink).unwrap();
+                mutate_rename_single(&lib.db_path, lib.item_ids[1], "a.png", &opts, &mut sink).unwrap();
                 t1
             }
         };
 
-        let before_snap = take_snapshot(&db_path, &root_dir)?;
+        let before_snap = take_snapshot(&lib.db_path, &lib.root_dir)?;
         let journal_len_before = read_journal(&oplog_path).unwrap().len();
 
-        let res = run_undo(&db_path, Some(&tx1), false, &opts, &mut sink);
+        let res = run_undo(&lib.db_path, Some(&tx1), false, &opts, &mut sink);
         prop_assert!(
             matches!(res, Err(CliError::Usage(_) | CliError::AlreadyExists(_))),
             "conflicting out-of-order undo must fail with Usage/AlreadyExists for {:?}, got {:?}",
@@ -806,7 +1085,7 @@ proptest! {
             res
         );
 
-        let after_snap = take_snapshot(&db_path, &root_dir)?;
+        let after_snap = take_snapshot(&lib.db_path, &lib.root_dir)?;
         let journal_len_after = read_journal(&oplog_path).unwrap().len();
         prop_assert_eq!(after_snap, before_snap);
         prop_assert_eq!(journal_len_after, journal_len_before);
@@ -818,24 +1097,23 @@ proptest! {
         r2 in 0i64..=5,
         cap2 in "[a-zA-Z0-9 ]{1,12}",
     ) {
-        let (_tmp, db_path, root_dir, ids) = setup_library();
+        let lib = setup_library();
         let mut sink = std::io::sink();
         let opts = MutationOptions::default();
 
-        let s0 = take_snapshot(&db_path, &root_dir)?;
-        let tx1 = mutate_rate(&db_path, r1, &[ids[1]], &opts, &mut sink)
+        let s0 = take_snapshot(&lib.db_path, &lib.root_dir)?;
+        let tx1 = mutate_rate(&lib.db_path, r1, &[lib.item_ids[1]], &opts, &mut sink)
             .unwrap()
-            .tx_id;
-        let _tx2 = mutate_rate(&db_path, r2, &[ids[3]], &opts, &mut sink).unwrap();
-        let _tx3 = mutate_caption(&db_path, &cap2, &[ids[3]], &opts, &mut sink).unwrap();
+            .tx_id
+            .unwrap();
+        let _tx2 = mutate_rate(&lib.db_path, r2, &[lib.item_ids[3]], &opts, &mut sink).unwrap();
+        let _tx3 = mutate_caption(&lib.db_path, &cap2, &[lib.item_ids[3]], &opts, &mut sink).unwrap();
 
-        if let Some(id1) = tx1 {
-            run_undo(&db_path, Some(&id1), false, &opts, &mut sink).unwrap();
-        }
-        let after = take_snapshot(&db_path, &root_dir)?;
-        // Item ids[1] is back to S0, while ids[3] retains tx2 & tx3 mutations.
-        prop_assert_eq!(&after.items[&ids[1]], &s0.items[&ids[1]]);
-        prop_assert_eq!(after.items[&ids[3]].rating, Some(r2));
-        prop_assert_eq!(after.items[&ids[3]].caption.as_deref(), Some(cap2.as_str()));
+        run_undo(&lib.db_path, Some(&tx1), false, &opts, &mut sink).unwrap();
+        let after = take_snapshot(&lib.db_path, &lib.root_dir)?;
+        // Item item_ids[1] is back to S0, while item_ids[3] retains tx2 & tx3 mutations.
+        prop_assert_eq!(&after.items[&lib.item_ids[1]], &s0.items[&lib.item_ids[1]]);
+        prop_assert_eq!(after.items[&lib.item_ids[3]].rating, Some(r2));
+        prop_assert_eq!(after.items[&lib.item_ids[3]].caption.as_deref(), Some(cap2.as_str()));
     }
 }

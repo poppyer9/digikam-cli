@@ -8,10 +8,13 @@ use tempfile::TempDir;
 use walkdir::WalkDir;
 
 use digikam_cli::doctor::run_doctor;
+use digikam_cli::error::CliError;
 use digikam_cli::fs_ops::{
     mutate_move_manifest, mutate_move_to, mutate_rename_manifest, mutate_rename_single,
 };
-use digikam_cli::oplog::{read_journal, resolve_oplog_path, run_undo, MutationOptions};
+use digikam_cli::oplog::{
+    read_journal, resolve_oplog_path, run_undo, MutationOptions, MutationReport,
+};
 use digikam_cli::relocate::{run_relocate, RelocateOptions, RelocateType};
 use digikam_cli::scanner::{run_scan, MediaFilter, ScanOptions};
 use digikam_cli::schema::{init_catalog, resolve_album_root_path};
@@ -69,7 +72,7 @@ struct ExpectedItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct MountState {
+struct CollectionRootState {
     root_path: String,
     is_network: bool,
     case_sensitive: Option<bool>,
@@ -81,13 +84,13 @@ struct ModelTx {
     reverted: bool,
     is_undo: bool,
     item_changes: Vec<(i64, ItemLoc, ItemLoc)>,
-    mount_change: Option<(MountState, MountState)>,
+    root_change: Option<(CollectionRootState, CollectionRootState)>,
 }
 
 struct LibraryModel {
     db_path: PathBuf,
-    mount_paths: Vec<PathBuf>,
-    current_mount: MountState,
+    root_paths: Vec<PathBuf>,
+    current_root: CollectionRootState,
     known_albums: BTreeSet<String>,
     items: Vec<ExpectedItem>,
     history: Vec<ModelTx>,
@@ -103,17 +106,17 @@ impl LibraryModel {
         fs::create_dir_all(storage.join("archive")).unwrap();
 
         #[cfg(unix)]
-        let mount_paths = {
-            let m0 = tmp.path().join("mount_0");
-            let m1 = tmp.path().join("mount_1");
-            let m2 = tmp.path().join("mount_2");
-            std::os::unix::fs::symlink(&storage, &m0).unwrap();
-            std::os::unix::fs::symlink(&storage, &m1).unwrap();
-            std::os::unix::fs::symlink(&storage, &m2).unwrap();
-            vec![m0, m1, m2]
+        let root_paths = {
+            let root_0 = tmp.path().join("root_0");
+            let root_1 = tmp.path().join("root_1");
+            let root_2 = tmp.path().join("root_2");
+            std::os::unix::fs::symlink(&storage, &root_0).unwrap();
+            std::os::unix::fs::symlink(&storage, &root_1).unwrap();
+            std::os::unix::fs::symlink(&storage, &root_2).unwrap();
+            vec![root_0, root_1, root_2]
         };
         #[cfg(not(unix))]
-        let mount_paths = vec![storage.clone()];
+        let root_paths = vec![storage.clone()];
 
         let specs: &[(&str, &str, bool, bool)] = &[
             ("/2026", "a.png", true, false),
@@ -160,7 +163,7 @@ impl LibraryModel {
         let mut sink = std::io::sink();
         let scan_opts = ScanOptions {
             db_path: db_path.clone(),
-            root_path: mount_paths[0].clone(),
+            root_path: root_paths[0].clone(),
             media: MediaFilter::All,
             full_rescan: false,
             no_exiftool: true,
@@ -205,12 +208,12 @@ impl LibraryModel {
         known_albums.insert("/2026".to_string());
         known_albums.insert("/archive".to_string());
 
-        let initial_resolved_root = fs::canonicalize(&mount_paths[0])
+        let initial_resolved_root = fs::canonicalize(&root_paths[0])
             .unwrap()
             .to_str()
             .unwrap()
             .to_string();
-        let current_mount = MountState {
+        let current_root = CollectionRootState {
             root_path: initial_resolved_root,
             is_network: false,
             case_sensitive: None,
@@ -218,8 +221,8 @@ impl LibraryModel {
 
         Self {
             db_path,
-            mount_paths,
-            current_mount,
+            root_paths,
+            current_root,
             known_albums,
             items,
             history: Vec::new(),
@@ -260,10 +263,10 @@ impl LibraryModel {
             .resolved_path
             .clone()
             .ok_or_else(|| TestCaseError::fail("missing resolved_path"))?;
-        if resolved_root != self.current_mount.root_path {
+        if resolved_root != self.current_root.root_path {
             return Err(TestCaseError::fail(format!(
                 "resolved root mismatch: got {resolved_root}, expected {}",
-                self.current_mount.root_path
+                self.current_root.root_path
             )));
         }
 
@@ -349,10 +352,10 @@ impl LibraryModel {
                 )));
             }
             let rpath = resolve_album_root_path(ident.as_deref(), spec.as_deref());
-            if rpath.as_deref() != Some(self.current_mount.root_path.as_str()) {
+            if rpath.as_deref() != Some(self.current_root.root_path.as_str()) {
                 return Err(TestCaseError::fail(format!(
                     "item #{id} resolved root {rpath:?} != {}",
-                    self.current_mount.root_path
+                    self.current_root.root_path
                 )));
             }
         }
@@ -436,7 +439,7 @@ impl LibraryModel {
             reverted: false,
             is_undo: false,
             item_changes: changes,
-            mount_change: None,
+            root_change: None,
         });
     }
 }
@@ -472,7 +475,7 @@ enum FsAction {
         fresh_name_idx: usize,
     },
     Relocate {
-        mount_idx: usize,
+        root_idx: usize,
         is_network: bool,
         case_sensitive: Option<bool>,
     },
@@ -525,8 +528,8 @@ fn action_strategy() -> impl Strategy<Value = FsAction> {
             0usize..3,
             any::<bool>(),
             prop_oneof![Just(None), Just(Some(true)), Just(Some(false))],
-        ).prop_map(|(mount_idx, is_network, case_sensitive)| FsAction::Relocate {
-            mount_idx,
+        ).prop_map(|(root_idx, is_network, case_sensitive)| FsAction::Relocate {
+            root_idx,
             is_network,
             case_sensitive,
         }),
@@ -570,11 +573,48 @@ fn check_batch_valid_against_model(
     true
 }
 
+fn finish_item_mutation(
+    model: &mut LibraryModel,
+    valid: bool,
+    res: Result<MutationReport, CliError>,
+    proposed: Vec<(i64, ItemLoc)>,
+    create_album: bool,
+) -> Result<(), TestCaseError> {
+    if !valid {
+        prop_assert!(res.is_err());
+        return Ok(());
+    }
+    let report =
+        res.map_err(|e| TestCaseError::fail(format!("expected mutation to succeed: {e}")))?;
+    let changes: Vec<_> = proposed
+        .into_iter()
+        .filter_map(|(id, dst)| {
+            let src = model.items.iter().find(|i| i.id == id).unwrap().loc.clone();
+            (src != dst).then_some((id, src, dst))
+        })
+        .collect();
+    if changes.is_empty() {
+        prop_assert!(!report.committed);
+    } else {
+        prop_assert!(report.committed);
+        let created: Vec<String> = if create_album {
+            changes
+                .iter()
+                .map(|(_, _, d)| d.album_rel.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        model.apply_item_moves(report.tx_id.unwrap(), changes, &created);
+    }
+    Ok(())
+}
+
 fn try_execute_undo(model: &mut LibraryModel, target_idx: usize) -> Result<(), TestCaseError> {
     let tx_id = model.history[target_idx].tx_id.clone();
     let is_reverted = model.history[target_idx].reverted;
     let item_changes = model.history[target_idx].item_changes.clone();
-    let mount_change = model.history[target_idx].mount_change.clone();
+    let root_change = model.history[target_idx].root_change.clone();
 
     let mut sink = std::io::sink();
     let res = run_undo(
@@ -635,8 +675,8 @@ fn try_execute_undo(model: &mut LibraryModel, target_idx: usize) -> Result<(), T
     let undo_tx_id = report.tx_id.unwrap();
 
     model.history[target_idx].reverted = true;
-    if let Some((before_m, _after_m)) = &mount_change {
-        model.current_mount = before_m.clone();
+    if let Some((before_root, _after_root)) = &root_change {
+        model.current_root = before_root.clone();
     }
     let mut inv_changes = Vec::with_capacity(item_changes.len());
     for (id, before, after) in item_changes {
@@ -644,13 +684,13 @@ fn try_execute_undo(model: &mut LibraryModel, target_idx: usize) -> Result<(), T
         item.loc = before.clone();
         inv_changes.push((id, after, before));
     }
-    let inv_mount = mount_change.map(|(b, a)| (a, b));
+    let inv_root = root_change.map(|(b, a)| (a, b));
     model.history.push(ModelTx {
         tx_id: undo_tx_id,
         reverted: false,
         is_undo: true,
         item_changes: inv_changes,
-        mount_change: inv_mount,
+        root_change: inv_root,
     });
     Ok(())
 }
@@ -706,29 +746,7 @@ proptest! {
                         &MutationOptions::default(),
                         &mut sink,
                     );
-                    if valid {
-                        let report = res.unwrap();
-                        let changes: Vec<_> = proposed
-                            .into_iter()
-                            .filter_map(|(id, dst)| {
-                                let src = model.items.iter().find(|i| i.id == id).unwrap().loc.clone();
-                                (src != dst).then_some((id, src, dst))
-                            })
-                            .collect();
-                        if changes.is_empty() {
-                            prop_assert!(!report.committed);
-                        } else {
-                            prop_assert!(report.committed);
-                            let created = if create_album {
-                                vec![target_alb]
-                            } else {
-                                Vec::new()
-                            };
-                            model.apply_item_moves(report.tx_id.unwrap(), changes, &created);
-                        }
-                    } else {
-                        prop_assert!(res.is_err());
-                    }
+                    finish_item_mutation(&mut model, valid, res, proposed, create_album)?;
                 }
                 FsAction::MoveSwapOrChain {
                     item_a,
@@ -772,24 +790,7 @@ proptest! {
                             &mut cursor,
                             &mut sink,
                         );
-                        if valid {
-                            let report = res.unwrap();
-                            let changes: Vec<_> = proposed
-                                .into_iter()
-                                .filter_map(|(id, dst)| {
-                                    let src = model.items.iter().find(|i| i.id == id).unwrap().loc.clone();
-                                    (src != dst).then_some((id, src, dst))
-                                })
-                                .collect();
-                            if changes.is_empty() {
-                                prop_assert!(!report.committed);
-                            } else {
-                                prop_assert!(report.committed);
-                                model.apply_item_moves(report.tx_id.unwrap(), changes, &[]);
-                            }
-                        } else {
-                            prop_assert!(res.is_err());
-                        }
+                        finish_item_mutation(&mut model, valid, res, proposed, false)?;
                     }
                 }
                 FsAction::MoveManifest {
@@ -832,29 +833,7 @@ proptest! {
                         &mut cursor,
                         &mut sink,
                     );
-                    if valid {
-                        let report = res.unwrap();
-                        let changes: Vec<_> = proposed
-                            .into_iter()
-                            .filter_map(|(id, dst)| {
-                                let src = model.items.iter().find(|i| i.id == id).unwrap().loc.clone();
-                                (src != dst).then_some((id, src, dst))
-                            })
-                            .collect();
-                        if changes.is_empty() {
-                            prop_assert!(!report.committed);
-                        } else {
-                            prop_assert!(report.committed);
-                            let created: Vec<String> = if create_album {
-                                changes.iter().map(|(_, _, d)| d.album_rel.clone()).collect()
-                            } else {
-                                Vec::new()
-                            };
-                            model.apply_item_moves(report.tx_id.unwrap(), changes, &created);
-                        }
-                    } else {
-                        prop_assert!(res.is_err());
-                    }
+                    finish_item_mutation(&mut model, valid, res, proposed, create_album)?;
                 }
                 FsAction::RenameSingle { item_idx, name_idx } => {
                     let item = &model.items[item_idx % model.items.len()];
@@ -875,19 +854,7 @@ proptest! {
                         &MutationOptions::default(),
                         &mut sink,
                     );
-                    if valid {
-                        let report = res.unwrap();
-                        let src = model.items.iter().find(|i| i.id == id).unwrap().loc.clone();
-                        let dst = proposed[0].1.clone();
-                        if src == dst {
-                            prop_assert!(!report.committed);
-                        } else {
-                            prop_assert!(report.committed);
-                            model.apply_item_moves(report.tx_id.unwrap(), vec![(id, src, dst)], &[]);
-                        }
-                    } else {
-                        prop_assert!(res.is_err());
-                    }
+                    finish_item_mutation(&mut model, valid, res, proposed, false)?;
                 }
                 FsAction::RenameSwapOrCycle { item_idxs, shift } => {
                     let mut chosen = Vec::new();
@@ -924,24 +891,7 @@ proptest! {
                             &mut cursor,
                             &mut sink,
                         );
-                        if valid {
-                            let report = res.unwrap();
-                            let changes: Vec<_> = proposed
-                                .into_iter()
-                                .filter_map(|(id, dst)| {
-                                    let src = model.items.iter().find(|i| i.id == id).unwrap().loc.clone();
-                                    (src != dst).then_some((id, src, dst))
-                                })
-                                .collect();
-                            if changes.is_empty() {
-                                prop_assert!(!report.committed);
-                            } else {
-                                prop_assert!(report.committed);
-                                model.apply_item_moves(report.tx_id.unwrap(), changes, &[]);
-                            }
-                        } else {
-                            prop_assert!(res.is_err());
-                        }
+                        finish_item_mutation(&mut model, valid, res, proposed, false)?;
                     }
                 }
                 FsAction::RenameChain {
@@ -986,36 +936,19 @@ proptest! {
                             &mut cursor,
                             &mut sink,
                         );
-                        if valid {
-                            let report = res.unwrap();
-                            let changes: Vec<_> = proposed
-                                .into_iter()
-                                .filter_map(|(id, dst)| {
-                                    let src = model.items.iter().find(|i| i.id == id).unwrap().loc.clone();
-                                    (src != dst).then_some((id, src, dst))
-                                })
-                                .collect();
-                            if changes.is_empty() {
-                                prop_assert!(!report.committed);
-                            } else {
-                                prop_assert!(report.committed);
-                                model.apply_item_moves(report.tx_id.unwrap(), changes, &[]);
-                            }
-                        } else {
-                            prop_assert!(res.is_err());
-                        }
+                        finish_item_mutation(&mut model, valid, res, proposed, false)?;
                     }
                 }
                 FsAction::Relocate {
-                    mount_idx,
+                    root_idx,
                     is_network,
                     case_sensitive,
                 } => {
-                    let target_path = model.mount_paths[mount_idx % model.mount_paths.len()]
+                    let target_path = model.root_paths[root_idx % model.root_paths.len()]
                         .to_str()
                         .unwrap()
                         .to_string();
-                    let next_mount = MountState {
+                    let next_root = CollectionRootState {
                         root_path: target_path.clone(),
                         is_network,
                         case_sensitive,
@@ -1026,7 +959,7 @@ proptest! {
                         RelocateType::LocalPath
                     };
                     let opts = RelocateOptions {
-                        from: &model.current_mount.root_path,
+                        from: &model.current_root.root_path,
                         to: &target_path,
                         relocate_type: rtype,
                         uuid: None,
@@ -1035,14 +968,14 @@ proptest! {
                     };
                     let report = run_relocate(&model.db_path, &opts, &mut sink).unwrap();
                     if report.committed {
-                        let before_m = model.current_mount.clone();
-                        model.current_mount = next_mount.clone();
+                        let before_root = model.current_root.clone();
+                        model.current_root = next_root.clone();
                         model.history.push(ModelTx {
                             tx_id: report.tx_id.unwrap(),
                             reverted: false,
                             is_undo: false,
                             item_changes: Vec::new(),
-                            mount_change: Some((before_m, next_mount)),
+                            root_change: Some((before_root, next_root)),
                         });
                     }
                 }
