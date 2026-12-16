@@ -525,6 +525,33 @@ pub fn run_history(
     Ok(entries)
 }
 
+pub(crate) fn ensure_no_tag_cycle(
+    conn: &Connection,
+    tag_id: i64,
+    after_pid: i64,
+) -> Result<(), CliError> {
+    if after_pid == tag_id {
+        return Err(CliError::Usage(
+            "Cannot move tag under itself or one of its descendants".to_string(),
+        ));
+    }
+    if after_pid != 0 {
+        let is_descendant: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM TagsTree WHERE id = ?1 AND pid = ?2",
+                params![after_pid, tag_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n > 0)?;
+        if is_descendant {
+            return Err(CliError::Usage(
+                "Cannot move tag under itself or one of its descendants".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn ensure_no_sibling_tag_clash(
     conn: &Connection,
     pid: i64,
@@ -732,6 +759,7 @@ pub(crate) fn apply_journal_op(conn: &Connection, op: &JournalOp) -> Result<(), 
             if *after_pid != 0 {
                 ensure_tag_exists(conn, *after_pid)?;
             }
+            ensure_no_tag_cycle(conn, *tag_id, *after_pid)?;
             ensure_no_sibling_tag_clash(
                 conn,
                 *after_pid,
@@ -1004,4 +1032,33 @@ pub fn run_undo(
         },
         stderr,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::{mutate_tag_create, mutate_tag_move};
+    use crate::schema::init_catalog;
+
+    #[test]
+    fn out_of_order_tag_move_undo_rejects_descendant_cycle_with_usage_error() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = tmp.path().join("digikam4.db");
+        init_catalog(&db, false).unwrap();
+        let mut sink = std::io::sink();
+        let opts = MutationOptions::default();
+
+        mutate_tag_create(&db, "Parent/Child", &opts, &mut sink).unwrap();
+        let tx1 = mutate_tag_move(&db, "Parent/Child", "/", &opts, &mut sink)
+            .unwrap()
+            .tx_id
+            .unwrap();
+        mutate_tag_move(&db, "Parent", "Child", &opts, &mut sink).unwrap();
+
+        let err = run_undo(&db, Some(&tx1), false, &opts, &mut sink).unwrap_err();
+        assert!(
+            matches!(err, CliError::Usage(_)),
+            "expected CliError::Usage on cycle, got {err:?}"
+        );
+    }
 }

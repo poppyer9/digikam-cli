@@ -10,8 +10,8 @@ use serde::Serialize;
 
 use crate::error::CliError;
 use crate::oplog::{
-    apply_journal_op, commit_and_journal, ensure_no_sibling_tag_clash, JournalOp, MutationOptions,
-    MutationReport,
+    apply_journal_op, commit_and_journal, ensure_no_sibling_tag_clash, ensure_no_tag_cycle,
+    JournalOp, MutationOptions, MutationReport,
 };
 use crate::schema::seed::{
     COLOR_LABEL_TAGS, INTERNAL_TAGS_ROOT, INTERNAL_TAG_PROPERTY, PICK_LABEL_TAGS,
@@ -2047,25 +2047,7 @@ pub fn mutate_tag_move(
                 })?
             };
 
-            if after_pid == tag_id {
-                return Err(CliError::Usage(
-                    "Cannot move tag under itself or one of its descendants".to_string(),
-                ));
-            }
-            if after_pid != 0 {
-                let is_descendant: bool = conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM TagsTree WHERE id = ?1 AND pid = ?2",
-                        params![after_pid, tag_id],
-                        |r| r.get::<_, i64>(0),
-                    )
-                    .map(|n| n > 0)?;
-                if is_descendant {
-                    return Err(CliError::Usage(
-                        "Cannot move tag under itself or one of its descendants".to_string(),
-                    ));
-                }
-            }
+            ensure_no_tag_cycle(conn, tag_id, after_pid)?;
 
             if before_pid == after_pid {
                 return Ok(Vec::new());
