@@ -832,7 +832,8 @@ fn custom_oplog_history_limit_and_relocate_root_undo() {
         )
         .unwrap();
     assert!(ident.starts_with("volumeid:?"), "ident={ident}");
-    assert_eq!(case_sens, 1);
+    let expected_case = if cfg!(target_os = "macos") { 1 } else { 2 };
+    assert_eq!(case_sens, expected_case);
     assert_eq!(rtype, 1);
 }
 

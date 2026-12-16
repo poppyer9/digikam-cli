@@ -787,6 +787,572 @@ fn metadata_fallback_seam_respects_default_no_exiftool_exiftool_only_and_errors(
 }
 
 #[test]
+fn scan_records_digikam_compatible_album_root_case_sensitivity() {
+    let tmp = TempDir::new().unwrap();
+    let db = init_db(&tmp);
+    let root = tmp.path().join("case_root");
+    write_file(&root.join("shot.png"), &minimal_png());
+
+    let db_str = db.to_str().unwrap();
+    let (code, stdout, stderr) = run_cli(&["--db", db_str, "--json", "scan", root.to_str().unwrap()]);
+    assert_eq!(code, 0, "scan failed: stdout={stdout} stderr={stderr}");
+
+    // digiKam CollectionLocation::CaseSensitivity: CaseInsensitive = 1, CaseSensitive = 2
+    let expected: i64 = if cfg!(target_os = "macos") { 1 } else { 2 };
+
+    let conn = Connection::open(&db).unwrap();
+    let persisted: i64 = conn
+        .query_row("SELECT caseSensitivity FROM AlbumRoots", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        persisted, expected,
+        "AlbumRoots.caseSensitivity must match digiKam CollectionLocation::CaseSensitivity"
+    );
+
+    let (code, albums_out, albums_err) = run_cli(&["--db", db_str, "--json", "albums"]);
+    assert_eq!(code, 0, "albums failed: stderr={albums_err}");
+    let albums_json: Value = serde_json::from_str(&albums_out).unwrap();
+    assert_eq!(
+        albums_json["collection_roots"][0]["case_sensitivity"],
+        expected
+    );
+}
+
+#[cfg(unix)]
+fn write_executable_stub(dir: &Path, name: &str, script: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    std::fs::write(&path, script).unwrap();
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&path, perms).unwrap();
+    path
+}
+
+#[cfg(unix)]
+fn prepended_path(stub_dir: &Path) -> std::ffi::OsString {
+    let orig = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths = vec![stub_dir.to_path_buf()];
+    paths.extend(std::env::split_paths(&orig));
+    std::env::join_paths(paths).unwrap()
+}
+
+#[cfg(unix)]
+fn run_bin_with_env(
+    args: &[&str],
+    envs: &[(&str, &std::ffi::OsStr)],
+) -> std::process::Output {
+    let bin = env!("CARGO_BIN_EXE_digikam-cli");
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(args);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.output().unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn stub_exiftool_extracts_raw_video_gps_comments_tags_and_labels() {
+    let tmp = TempDir::new().unwrap();
+    let db = init_db(&tmp);
+    let root = tmp.path().join("stub_happy");
+    write_file(&root.join("photo.cr2"), b"fake raw cr2 payload");
+    write_file(&root.join("clip.mkv"), b"fake mkv video payload");
+
+    let stub_dir = tmp.path().join("bin");
+    std::fs::create_dir_all(&stub_dir).unwrap();
+    let spawn_log = tmp.path().join("spawns.log");
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "-ver" ]; then
+    echo "12.76"
+    exit 0
+fi
+echo "spawn" >> "{spawns}"
+file=""
+while IFS= read -r line; do
+    case "$line" in
+        -stay_open) IFS= read -r next; [ "$next" = "False" ] && exit 0 ;;
+        -json|-n) ;;
+        -execute*)
+            id="${{line#-execute}}"
+            case "$file" in
+                *photo.cr2)
+                    cat <<'JSON'
+[{{
+  "ImageWidth": 6000.0,
+  "ImageHeight": "4000",
+  "Orientation": 6,
+  "Rating": 5,
+  "DateTimeOriginal": "2026:06:15 09:45:12",
+  "DateTimeDigitized": "2026:06:15 09:45:13",
+  "Make": "Canon",
+  "Model": "EOS R5",
+  "LensModel": "RF 50mm F1.2L",
+  "FNumber": "1.4",
+  "FocalLength": 50.0,
+  "FocalLengthIn35mmFormat": 50,
+  "ExposureTime": 0.004,
+  "ExposureProgram": 3,
+  "ExposureMode": 0,
+  "ISO": "800",
+  "Flash": 16,
+  "WhiteBalance": 0,
+  "MeteringMode": 5,
+  "Description": "Golden hour portrait",
+  "Headline": "Summer Walk",
+  "Title": 2026,
+  "TagsList": ["People/Alice", "Places/Kyoto"],
+  "Subject": "Places/Kyoto, Portrait",
+  "PickLabel": 3,
+  "ColorLabel": 2,
+  "GPSLatitude": 35.0116,
+  "GPSLongitude": -135.7681,
+  "GPSAltitude": 55.5
+}}]
+JSON
+                    echo "{{ready$id}}"
+                    ;;
+                *clip.mkv)
+                    cat <<'JSON'
+[{{
+  "ImageWidth": 3840,
+  "ImageHeight": 2160,
+  "CreateDate": "2026-06-15T10:00:00Z",
+  "Duration": 12.345,
+  "VideoFrameRate": 29.97,
+  "CompressorID": "h265",
+  "AudioFormat": "aac"
+}}]
+JSON
+                    echo "{{ready$id}}"
+                    ;;
+            esac
+            ;;
+        *) file="$line" ;;
+    esac
+done
+"#,
+        spawns = spawn_log.display()
+    );
+    write_executable_stub(&stub_dir, "exiftool", &script);
+    let path_env = prepended_path(&stub_dir);
+
+    let out = run_bin_with_env(
+        &[
+            "--db",
+            db.to_str().unwrap(),
+            "--json",
+            "scan",
+            root.to_str().unwrap(),
+            "--jobs",
+            "1",
+        ],
+        &[("PATH", &path_env)],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout} stderr={stderr}");
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["exiftool_used"], true);
+    assert_eq!(report["warnings"], 0);
+    assert_eq!(report["items_added"], 2);
+
+    // Persistent worker handles both files in a single process spawn
+    let spawns = std::fs::read_to_string(&spawn_log).unwrap();
+    assert_eq!(spawns.lines().count(), 1, "expected persistent worker reuse");
+
+    let conn = Connection::open(&db).unwrap();
+    let (photo_id, w, h, rating, fmt): (i64, i64, i64, i64, String) = conn
+        .query_row(
+            "SELECT Images.id, ImageInformation.width, ImageInformation.height, ImageInformation.rating, ImageInformation.format
+             FROM Images INNER JOIN ImageInformation ON ImageInformation.imageid = Images.id
+             WHERE Images.name = 'photo.cr2'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap();
+    assert_eq!((w, h, rating, fmt.as_str()), (6000, 4000, 5, "RAW-CR2"));
+
+    let (make, model, lens, fnum, iso): (String, String, String, f64, i64) = conn
+        .query_row(
+            "SELECT make, model, lens, aperture, sensitivity FROM ImageMetadata WHERE imageid = ?1",
+            [photo_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap();
+    assert_eq!((make.as_str(), model.as_str(), lens.as_str(), iso), ("Canon", "EOS R5", "RF 50mm F1.2L", 800));
+    assert!((fnum - 1.4).abs() < 1e-6);
+
+    let (lat_num, lon_num, alt): (f64, f64, f64) = conn
+        .query_row(
+            "SELECT latitudeNumber, longitudeNumber, altitude FROM ImagePositions WHERE imageid = ?1",
+            [photo_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert!((lat_num - 35.0116).abs() < 1e-4);
+    assert!((lon_num - (-135.7681)).abs() < 1e-4);
+    assert!((alt - 55.5).abs() < 1e-4);
+
+    let comment_cnt: i64 = conn
+        .query_row("SELECT COUNT(*) FROM ImageComments WHERE imageid = ?1", [photo_id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(comment_cnt, 3);
+
+    let tag_names: Vec<String> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT Tags.name FROM Tags
+                 INNER JOIN ImageTags ON ImageTags.tagid = Tags.id
+                 WHERE ImageTags.imageid = ?1
+                 ORDER BY Tags.name",
+            )
+            .unwrap();
+        stmt.query_map([photo_id], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+    assert_eq!(
+        tag_names,
+        vec![
+            "Alice",
+            "Color Label Orange",
+            "Kyoto",
+            "Pick Label Accepted",
+            "Portrait",
+        ]
+    );
+
+    let (dur, fps, vcodec, acodec): (String, String, String, String) = conn
+        .query_row(
+            "SELECT VideoMetadata.duration, VideoMetadata.frameRate, VideoMetadata.videoCodec, VideoMetadata.audioCompressor
+             FROM Images INNER JOIN VideoMetadata ON VideoMetadata.imageid = Images.id
+             WHERE Images.name = 'clip.mkv'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!((dur.as_str(), fps.as_str(), vcodec.as_str(), acodec.as_str()), ("12345", "29.97", "h265", "aac"));
+}
+
+#[cfg(unix)]
+#[test]
+fn stub_exiftool_handles_malformed_json_and_unexpected_stdout() {
+    let tmp = TempDir::new().unwrap();
+    let db = init_db(&tmp);
+    let root = tmp.path().join("malformed_raws");
+    for name in ["a.cr2", "b.cr2", "c.cr2", "d.cr2"] {
+        write_file(&root.join(name), b"fake raw bytes");
+    }
+
+    let stub_dir = tmp.path().join("bin");
+    std::fs::create_dir_all(&stub_dir).unwrap();
+    let queries = tmp.path().join("queries.log");
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "-ver" ]; then
+    echo "12.76"
+    exit 0
+fi
+while IFS= read -r line; do
+    case "$line" in
+        -stay_open) IFS= read -r next; [ "$next" = "False" ] && exit 0 ;;
+        -json|-n) ;;
+        -execute*)
+            id="${{line#-execute}}"
+            echo "q" >> "{queries}"
+            qnum=$(wc -l < "{queries}" | tr -d ' ')
+            if [ "$qnum" -eq 1 ]; then
+                echo "{{corrupt json"
+            elif [ "$qnum" -eq 2 ]; then
+                echo '{{"unexpected":"object"}}'
+            elif [ "$qnum" -eq 3 ]; then
+                echo '[]'
+            else
+                echo '[{{"Make":"RecoveredAfterJsonErr"}}]'
+            fi
+            echo "{{ready$id}}"
+            ;;
+        *) ;;
+    esac
+done
+"#,
+        queries = queries.display()
+    );
+    write_executable_stub(&stub_dir, "exiftool", &script);
+    let path_env = prepended_path(&stub_dir);
+
+    // 1. --exiftool-only fails cleanly with structured JSON error and rolls back all items
+    let fail_out = run_bin_with_env(
+        &[
+            "--db",
+            db.to_str().unwrap(),
+            "--json",
+            "scan",
+            root.to_str().unwrap(),
+            "--exiftool-only",
+            "--jobs",
+            "1",
+        ],
+        &[("PATH", &path_env)],
+    );
+    assert!(!fail_out.status.success(), "--exiftool-only must abort on malformed JSON");
+    let err_stderr = String::from_utf8_lossy(&fail_out.stderr);
+    let err_json: Value = serde_json::from_str(err_stderr.trim()).unwrap();
+    assert_eq!(err_json["code"], "INTERNAL_ERROR");
+    assert!(
+        err_json["error"]
+            .as_str()
+            .unwrap()
+            .contains("Invalid exiftool JSON output"),
+        "stderr={err_stderr}"
+    );
+    {
+        let conn = Connection::open(&db).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM Images", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0, "failed --exiftool-only scan must leave 0 partial rows");
+    }
+
+    // Reset query counter and test default mode (degrades gracefully with warning & recovers)
+    std::fs::remove_file(&queries).unwrap();
+    let ok_out = run_bin_with_env(
+        &[
+            "--db",
+            db.to_str().unwrap(),
+            "--json",
+            "scan",
+            root.to_str().unwrap(),
+            "--jobs",
+            "1",
+        ],
+        &[("PATH", &path_env)],
+    );
+    let stdout = String::from_utf8_lossy(&ok_out.stdout);
+    let stderr = String::from_utf8_lossy(&ok_out.stderr);
+    assert!(ok_out.status.success(), "stdout={stdout} stderr={stderr}");
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["items_added"], 4);
+    assert_eq!(report["warnings"], 1, "stderr={stderr}");
+    assert!(stderr.contains("Invalid exiftool JSON output"), "stderr={stderr}");
+
+    let conn = Connection::open(&db).unwrap();
+    let recovered: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM ImageMetadata WHERE make = 'RecoveredAfterJsonErr'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(recovered, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn stub_exiftool_mid_batch_crash_respawns_and_continues() {
+    let tmp = TempDir::new().unwrap();
+    let db = init_db(&tmp);
+    let root = tmp.path().join("crash_raws");
+    for name in ["a.cr2", "b.cr2", "c.cr2"] {
+        write_file(&root.join(name), b"fake raw bytes");
+    }
+
+    let stub_dir = tmp.path().join("bin");
+    std::fs::create_dir_all(&stub_dir).unwrap();
+    let spawns = tmp.path().join("spawns.log");
+    let queries = tmp.path().join("queries.log");
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "-ver" ]; then
+    echo "12.76"
+    exit 0
+fi
+echo "spawn" >> "{spawns}"
+while IFS= read -r line; do
+    case "$line" in
+        -stay_open) IFS= read -r next; [ "$next" = "False" ] && exit 0 ;;
+        -json|-n) ;;
+        -execute*)
+            id="${{line#-execute}}"
+            echo "q" >> "{queries}"
+            qnum=$(wc -l < "{queries}" | tr -d ' ')
+            if [ "$qnum" -eq 2 ]; then
+                # Crash mid-batch without emitting sentinel
+                exit 42
+            fi
+            echo "[{{\"Make\":\"Make$qnum\"}}]"
+            echo "{{ready$id}}"
+            ;;
+        *) ;;
+    esac
+done
+"#,
+        spawns = spawns.display(),
+        queries = queries.display()
+    );
+    write_executable_stub(&stub_dir, "exiftool", &script);
+    let path_env = prepended_path(&stub_dir);
+
+    let out = run_bin_with_env(
+        &[
+            "--db",
+            db.to_str().unwrap(),
+            "--json",
+            "scan",
+            root.to_str().unwrap(),
+            "--jobs",
+            "1",
+        ],
+        &[("PATH", &path_env)],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout} stderr={stderr}");
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["items_added"], 3);
+    assert_eq!(report["warnings"], 1, "stderr={stderr}");
+    assert!(
+        stderr.contains("terminated unexpectedly"),
+        "expected termination warning in stderr, got: {stderr}"
+    );
+
+    let spawn_count = std::fs::read_to_string(&spawns).unwrap().lines().count();
+    assert_eq!(spawn_count, 2, "expected fresh worker spawn after mid-batch crash");
+
+    let conn = Connection::open(&db).unwrap();
+    let mut makes: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT make FROM ImageMetadata ORDER BY make")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+    makes.sort();
+    assert_eq!(makes, vec!["Make1", "Make3"]);
+
+    // Verify missing exiftool on PATH causes --exiftool-only to fail with exit code 4
+    let empty_bin = tmp.path().join("empty_bin");
+    std::fs::create_dir_all(&empty_bin).unwrap();
+    let missing_out = run_bin_with_env(
+        &[
+            "--db",
+            db.to_str().unwrap(),
+            "scan",
+            root.to_str().unwrap(),
+            "--exiftool-only",
+        ],
+        &[("PATH", empty_bin.as_os_str())],
+    );
+    assert_eq!(missing_out.status.code(), Some(4));
+}
+
+#[cfg(unix)]
+#[test]
+fn stub_exiftool_timeout_kills_hung_worker_and_recovers_on_next_item() {
+    let tmp = TempDir::new().unwrap();
+    let db = init_db(&tmp);
+    let root = tmp.path().join("timeout_raws");
+    write_file(&root.join("01_hang.cr2"), b"fake raw 1");
+    write_file(&root.join("02_fast.cr2"), b"fake raw 2");
+
+    let stub_dir = tmp.path().join("bin");
+    std::fs::create_dir_all(&stub_dir).unwrap();
+    let state_file = tmp.path().join("invocations.log");
+    let query_file = tmp.path().join("queries.log");
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "-ver" ]; then
+    echo "12.76"
+    exit 0
+fi
+echo "spawn" >> "{state}"
+id=""
+while IFS= read -r line; do
+    case "$line" in
+        -stay_open) IFS= read -r next; [ "$next" = "False" ] && exit 0 ;;
+        -json|-n) ;;
+        -execute*)
+            id="${{line#-execute}}"
+            echo "q" >> "{queries}"
+            qnum=$(wc -l < "{queries}" | tr -d ' ')
+            if [ "$qnum" -eq 1 ]; then
+                sleep 3
+                echo '[{{"Make":"TooLate"}}]'
+                echo "{{ready$id}}"
+            else
+                echo '[{{"Make":"RecoveredCam","Model":"M2","ImageWidth":4000,"ImageHeight":3000}}]'
+                echo "{{ready$id}}"
+            fi
+            ;;
+        *) ;;
+    esac
+done
+"#,
+        state = state_file.display(),
+        queries = query_file.display()
+    );
+    write_executable_stub(&stub_dir, "exiftool", &script);
+    let path_env = prepended_path(&stub_dir);
+
+    let start = std::time::Instant::now();
+    let out = run_bin_with_env(
+        &[
+            "--db",
+            db.to_str().unwrap(),
+            "--json",
+            "scan",
+            root.to_str().unwrap(),
+            "--jobs",
+            "1",
+        ],
+        &[
+            ("PATH", &path_env),
+            ("DIGIKAM_CLI_EXIFTOOL_TIMEOUT_MS", std::ffi::OsStr::new("200")),
+        ],
+    );
+    let elapsed = start.elapsed();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "default scan should degrade gracefully on timeout: stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "scan should abort hung exiftool quickly via DIGIKAM_CLI_EXIFTOOL_TIMEOUT_MS, took {elapsed:?}"
+    );
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["warnings"], 1, "stderr={stderr}");
+    assert!(
+        stderr.contains("timed out") && stderr.contains("200ms"),
+        "expected timeout duration in stderr, got: {stderr}"
+    );
+
+    let spawns = std::fs::read_to_string(&state_file).unwrap();
+    assert!(
+        spawns.lines().count() >= 2,
+        "expected worker respawn after timeout, spawns={spawns:?}"
+    );
+
+    let conn = Connection::open(&db).unwrap();
+    let recovered_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM ImageMetadata WHERE make = 'RecoveredCam'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(recovered_count, 1);
+}
+
+#[ignore = "Tier 3: requires host exiftool binary"]
+#[test]
 fn live_exiftool_integration_when_installed() {
     let has_exiftool = std::process::Command::new("exiftool")
         .arg("-ver")

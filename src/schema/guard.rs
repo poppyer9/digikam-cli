@@ -1,11 +1,24 @@
 use std::io::Write;
 use std::path::Path;
+use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 
 use crate::error::CliError;
 use crate::schema::SCHEMA_VERSION_V17;
+
+const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5000;
+const BUSY_TIMEOUT_ENV: &str = "DIGIKAM_CLI_BUSY_TIMEOUT_MS";
+
+fn busy_timeout_from_env() -> Duration {
+    std::env::var(BUSY_TIMEOUT_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or_else(|| Duration::from_millis(DEFAULT_BUSY_TIMEOUT_MS))
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SchemaInfo {
@@ -99,7 +112,7 @@ pub fn open_for_read(
 pub fn open_for_write(db_path: &Path, force: bool) -> Result<(Connection, SchemaInfo), CliError> {
     ensure_exists(db_path)?;
     let conn = Connection::open(db_path)?;
-    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.busy_timeout(busy_timeout_from_env())?;
     let info = read_schema_info(&conn)?;
     if !info.is_v17 && !force {
         return Err(CliError::SchemaMismatch {

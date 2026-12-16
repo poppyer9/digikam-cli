@@ -13,6 +13,35 @@ pub const UNIQUE_HASH_VERSION: i64 = 3;
 pub use ddl::init_catalog;
 pub use guard::{open_for_read, open_for_write, read_schema_info, SchemaInfo};
 
+/// digiKam `CollectionLocation::CaseSensitivity` enum values (`collectionlocation.h`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i64)]
+pub enum CaseSensitivity {
+    Unknown = 0,
+    Insensitive = 1,
+    Sensitive = 2,
+}
+
+impl CaseSensitivity {
+    /// OS default matching digiKam's filesystem assumptions (case-insensitive on macOS,
+    /// case-sensitive on Linux/POSIX).
+    pub fn default_for_os() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::Insensitive
+        } else {
+            Self::Sensitive
+        }
+    }
+
+    pub fn from_override(case_sensitive: Option<bool>) -> Self {
+        match case_sensitive {
+            Some(true) => Self::Sensitive,
+            Some(false) => Self::Insensitive,
+            None => Self::default_for_os(),
+        }
+    }
+}
+
 fn hex_val(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),

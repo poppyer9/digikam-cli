@@ -21,7 +21,7 @@ use crate::metadata::{
     RAW_EXTENSIONS,
 };
 use crate::schema::seed::{COLOR_LABEL_TAGS, INTERNAL_TAGS_ROOT, PICK_LABEL_TAGS};
-use crate::schema::{open_for_write, resolve_album_root_path};
+use crate::schema::{open_for_write, resolve_album_root_path, CaseSensitivity};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaFilter {
@@ -250,7 +250,7 @@ fn find_or_create_album_root(conn: &Connection, canon_root: &Path) -> Result<i64
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "root".to_string());
     let identifier = format!("volumeid:?path={}", canon_root.display());
-    let case_sensitivity = if cfg!(target_os = "macos") { 0 } else { 1 };
+    let case_sensitivity = CaseSensitivity::default_for_os() as i64;
 
     conn.execute(
         "INSERT INTO AlbumRoots (label, status, type, identifier, specificPath, caseSensitivity)

@@ -3,7 +3,7 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -12,11 +12,29 @@ use crate::metadata::xmp::clean_tag_path;
 use crate::metadata::{format_gps_dms_string, normalize_exif_datetime, ExtractedMetadata, MetadataFallback};
 
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
+const EXIFTOOL_TIMEOUT_ENV: &str = "DIGIKAM_CLI_EXIFTOOL_TIMEOUT_MS";
+
+fn timeout_from_env() -> Duration {
+    std::env::var(EXIFTOOL_TIMEOUT_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or_else(|| Duration::from_secs(DEFAULT_TIMEOUT_SECS))
+}
+
+fn format_timeout(d: Duration) -> String {
+    if d.subsec_millis() == 0 && d.as_secs() > 0 {
+        format!("{}s", d.as_secs())
+    } else {
+        format!("{}ms", d.as_millis())
+    }
+}
 
 #[derive(Debug)]
 struct WorkerProcess {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     lines_rx: mpsc::Receiver<Result<String, String>>,
     next_id: u64,
     timeout: Duration,
@@ -67,7 +85,7 @@ impl WorkerProcess {
 
         Ok(Self {
             child,
-            stdin,
+            stdin: Some(stdin),
             lines_rx: rx,
             next_id: 1,
             timeout,
@@ -82,31 +100,48 @@ impl WorkerProcess {
             CliError::Other(format!("Non-UTF-8 path for exiftool: {}", path.display()))
         })?;
 
-        writeln!(self.stdin, "-json")?;
-        writeln!(self.stdin, "-n")?;
-        writeln!(self.stdin, "{path_str}")?;
-        writeln!(self.stdin, "-execute{id}")?;
-        self.stdin.flush()?;
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| CliError::Other("exiftool stdin pipe closed".to_string()))?;
+        writeln!(stdin, "-json")?;
+        writeln!(stdin, "-n")?;
+        writeln!(stdin, "{path_str}")?;
+        writeln!(stdin, "-execute{id}")?;
+        stdin.flush()?;
 
         let sentinel = format!("{{ready{id}}}");
         let mut buf = String::new();
+        let deadline = Instant::now() + self.timeout;
+        let timeout_err = |child: &mut Child| {
+            let _ = child.kill();
+            CliError::Other(format!(
+                "exiftool timed out after {} on '{}'",
+                format_timeout(self.timeout),
+                path.display()
+            ))
+        };
         loop {
-            match self.lines_rx.recv_timeout(self.timeout) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(timeout_err(&mut self.child));
+            }
+            match self.lines_rx.recv_timeout(remaining) {
                 Ok(Ok(line)) => {
                     if line.trim() == sentinel {
                         break;
                     }
                     buf.push_str(&line);
                 }
-                Ok(Err(msg)) => return Err(CliError::Other(msg)),
-                Err(_) => {
-                    let _ = self.child.kill();
-                    return Err(CliError::Other(format!(
-                        "exiftool timed out after {}s on '{}'",
-                        self.timeout.as_secs(),
-                        path.display()
-                    )));
+                Ok(Err(msg)) => {
+                    if let Ok(Some(status)) = self.child.try_wait() {
+                        if !status.success() {
+                            return Err(CliError::Other(format!("{msg} (exit status {status})")));
+                        }
+                    }
+                    return Err(CliError::Other(msg));
                 }
+                Err(_) => return Err(timeout_err(&mut self.child)),
             }
         }
 
@@ -121,10 +156,23 @@ impl WorkerProcess {
 
 impl Drop for WorkerProcess {
     fn drop(&mut self) {
-        let _ = writeln!(self.stdin, "-stay_open");
-        let _ = writeln!(self.stdin, "False");
-        let _ = self.stdin.flush();
-        let _ = self.child.wait();
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = writeln!(stdin, "-stay_open");
+            let _ = writeln!(stdin, "False");
+            let _ = stdin.flush();
+        }
+        let deadline = Instant::now() + Duration::from_millis(250);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    return;
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(5)),
+            }
+        }
     }
 }
 
@@ -135,13 +183,19 @@ pub struct ExifToolWorker {
     timeout: Duration,
 }
 
-impl Default for ExifToolWorker {
-    fn default() -> Self {
+impl ExifToolWorker {
+    pub fn with_timeout(timeout: Duration) -> Self {
         Self {
             available: OnceLock::new(),
             proc: Mutex::new(None),
-            timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+            timeout,
         }
+    }
+}
+
+impl Default for ExifToolWorker {
+    fn default() -> Self {
+        Self::with_timeout(timeout_from_env())
     }
 }
 
@@ -183,10 +237,14 @@ fn json_i64(obj: &Value, keys: &[&str]) -> Option<i64> {
 fn json_f64(obj: &Value, keys: &[&str]) -> Option<f64> {
     for k in keys {
         if let Some(v) = obj.get(*k) {
-            if let Some(f) = v.as_f64() {
+            if let Some(f) = v.as_f64().filter(|f| f.is_finite()) {
                 return Some(f);
             }
-            if let Some(s) = v.as_str().and_then(|s| s.trim().parse::<f64>().ok()) {
+            if let Some(s) = v
+                .as_str()
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .filter(|f| f.is_finite())
+            {
                 return Some(s);
             }
         }

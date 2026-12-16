@@ -10,6 +10,7 @@ use crate::oplog::{
     RelocateRootState,
 };
 use crate::schema::{open_for_write, resolve_album_root_path};
+pub use crate::schema::CaseSensitivity;
 
 /// digiKam `CollectionLocation::Type` enum values (`collectionlocation.h`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,14 +18,6 @@ use crate::schema::{open_for_write, resolve_album_root_path};
 pub enum CollectionRootType {
     VolumeHardWired = 1,
     Network = 3,
-}
-
-/// digiKam `CollectionLocation::CaseSensitivity` enum values (`collectionlocation.h`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(i64)]
-pub enum CaseSensitivity {
-    Insensitive = 1,
-    Sensitive = 2,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,22 +99,13 @@ fn read_collection_file_uuid(root_dir: &Path) -> Option<String> {
     }
 }
 
-fn resolve_case_sensitivity(case_sensitive: Option<bool>) -> CaseSensitivity {
-    match case_sensitive {
-        Some(true) => CaseSensitivity::Sensitive,
-        Some(false) => CaseSensitivity::Insensitive,
-        None if cfg!(target_os = "macos") => CaseSensitivity::Insensitive,
-        None => CaseSensitivity::Sensitive,
-    }
-}
-
 fn build_target_root_state(
     clean_to: &str,
     relocate_type: RelocateType,
     uuid: Option<&str>,
     case_sensitive: Option<bool>,
 ) -> Result<RelocateRootState, CliError> {
-    let case_sens = Some(resolve_case_sensitivity(case_sensitive) as i64);
+    let case_sens = Some(CaseSensitivity::from_override(case_sensitive) as i64);
 
     if relocate_type != RelocateType::LocalUuid && uuid.is_some() {
         return Err(CliError::Usage(
