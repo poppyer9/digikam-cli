@@ -5,6 +5,18 @@ use digikam_cli::metadata::image::extract_image_metadata_bytes;
 use digikam_cli::metadata::video::extract_video_metadata_bytes;
 use digikam_cli::metadata::xmp::parse_xmp_bytes;
 
+fn prop_config(default_cases: u32) -> ProptestConfig {
+    let cases = std::env::var("PROPTEST_CASES")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|&c| c > 0)
+        .unwrap_or(default_cases);
+    ProptestConfig {
+        cases,
+        ..ProptestConfig::default()
+    }
+}
+
 fn jpeg_like_strategy() -> impl Strategy<Value = Vec<u8>> {
     (
         prop::collection::vec(any::<u8>(), 0..256),
@@ -91,7 +103,7 @@ fn xmp_like_strategy() -> impl Strategy<Value = Vec<u8>> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(128))]
+    #![proptest_config(prop_config(128))]
 
     #[test]
     fn prop_image_parser_never_panics_on_arbitrary_or_container_bytes(

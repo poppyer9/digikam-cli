@@ -1,7 +1,7 @@
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
@@ -15,7 +15,7 @@ const MAX_RSS_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_COMMAND_DURATION: Duration = Duration::from_secs(10);
 
 struct ChildMetrics {
-    exit_code: i32,
+    status: ExitStatus,
     stdout_bytes: Vec<u8>,
     stderr: String,
     elapsed: Duration,
@@ -59,7 +59,7 @@ mod linux_rusage {
             -> c_int;
     }
 
-    pub fn reap_with_rusage(pid: u32) -> (i32, Option<u64>) {
+    pub fn reap_with_rusage(pid: u32) -> (std::process::ExitStatus, Option<u64>) {
         use std::os::unix::process::ExitStatusExt;
         use std::process::ExitStatus;
 
@@ -77,10 +77,9 @@ mod linux_rusage {
             break;
         }
         let exit = ExitStatus::from_raw(status);
-        let code = exit.code().unwrap_or(-1);
         // On Linux, ru_maxrss is reported in KiB.
         let peak_bytes = (rusage.ru_maxrss.max(0) as u64).saturating_mul(1024);
-        (code, Some(peak_bytes))
+        (exit, Some(peak_bytes))
     }
 }
 
@@ -117,21 +116,22 @@ where
     });
 
     #[cfg(target_os = "linux")]
-    let (exit_code, peak_rss_bytes) = {
+    let (status, peak_rss_bytes) = {
         let res = linux_rusage::reap_with_rusage(pid);
+        // `wait4` already reaped the child PID, so `Child` must not `wait` again.
         std::mem::forget(child);
         res
     };
 
     #[cfg(not(target_os = "linux"))]
-    let (exit_code, peak_rss_bytes) = {
+    let (status, peak_rss_bytes) = {
         let _ = pid;
         let status = child.wait().expect("wait child");
-        (status.code().unwrap_or(-1), None)
+        (status, None)
     };
 
     ChildMetrics {
-        exit_code,
+        status,
         stdout_bytes,
         stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
         elapsed: start.elapsed(),
@@ -242,12 +242,17 @@ fn build_synthetic_50k_catalog(db_path: &Path) {
     tx.commit().expect("commit 50k synthetic catalog");
 }
 
-fn assert_rss_and_latency(label: &str, metrics: &ChildMetrics) {
-    assert_eq!(
-        metrics.exit_code, 0,
-        "{label} failed (exit {}): {}",
-        metrics.exit_code, metrics.stderr
+fn assert_child_success(label: &str, metrics: &ChildMetrics) {
+    assert!(
+        metrics.status.success(),
+        "{label} failed (status: {}): {}",
+        metrics.status,
+        metrics.stderr
     );
+}
+
+fn assert_rss_and_latency(label: &str, metrics: &ChildMetrics) {
+    assert_child_success(label, metrics);
     let rss_mib = metrics.peak_rss_bytes.map(|b| b as f64 / (1024.0 * 1024.0));
     println!(
         "[scale-50k] {label}: elapsed={:.3}s, peak_rss={}",
@@ -320,6 +325,12 @@ fn scale_50k_items_query_duplicates_stats_latency_and_rss_ceiling() {
     assert_eq!(stats["duplicate_items"], SCALE_DUPLICATE_GROUPS * 2);
 }
 
+fn companion_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
 fn copy_catalog_non_destructively(src_db: &Path, dst_dir: &Path) -> PathBuf {
     let file_name = src_db
         .file_name()
@@ -328,14 +339,11 @@ fn copy_catalog_non_destructively(src_db: &Path, dst_dir: &Path) -> PathBuf {
     std::fs::copy(src_db, &dst_db).expect("copy shadow catalog db");
 
     for suffix in ["-wal", "-shm"] {
-        let mut src_sidecar = src_db.as_os_str().to_os_string();
-        src_sidecar.push(suffix);
-        let src_sidecar = PathBuf::from(src_sidecar);
-        if src_sidecar.exists() {
-            let mut dst_sidecar = dst_db.as_os_str().to_os_string();
-            dst_sidecar.push(suffix);
-            std::fs::copy(&src_sidecar, Path::new(&dst_sidecar))
-                .expect("copy shadow catalog wal/shm sidecar");
+        let src_companion = companion_path(src_db, suffix);
+        if src_companion.exists() {
+            let dst_companion = companion_path(&dst_db, suffix);
+            std::fs::copy(&src_companion, &dst_companion)
+                .expect("copy SQLite wal/shm companion file");
         }
     }
     dst_db
@@ -347,12 +355,17 @@ where
     S: AsRef<OsStr>,
 {
     let m = run_bin_measured(args);
-    assert_eq!(
-        m.exit_code, 0,
-        "command failed (exit {}): stderr={}",
-        m.exit_code, m.stderr
-    );
+    assert_child_success("digikam-cli", &m);
     serde_json::from_slice(&m.stdout_bytes).expect("valid JSON stdout")
+}
+
+fn run_catalog_mut_json(db_s: &str, cmd_args: &[&str], is_v17: bool) -> Value {
+    let mut args = vec!["--db", db_s, "--json"];
+    args.extend_from_slice(cmd_args);
+    if !is_v17 {
+        args.push("--force");
+    }
+    run_bin_json(args)
 }
 
 #[test]
@@ -411,23 +424,20 @@ fn shadow_catalog_interop_preserves_integrity_and_doctor_health() {
         .and_then(|r| r["id"].as_i64())
     {
         let root_id_str = first_root_id.to_string();
-        let mut args = vec![
-            "--db",
+        let reloc = run_catalog_mut_json(
             db_s,
-            "--json",
-            "relocate",
-            "--from",
-            &root_id_str,
-            "--to",
-            "/tmp/digikam-cli-shadow-relocate-dry-run",
-            "--type",
-            "local-path",
-            "--dry-run",
-        ];
-        if !is_v17 {
-            args.push("--force");
-        }
-        let reloc = run_bin_json(args);
+            &[
+                "relocate",
+                "--from",
+                &root_id_str,
+                "--to",
+                "/tmp/digikam-cli-shadow-relocate-dry-run",
+                "--type",
+                "local-path",
+                "--dry-run",
+            ],
+            is_v17,
+        );
         assert_eq!(reloc["dry_run"], true);
         assert_eq!(reloc["committed"], false);
     }
@@ -448,26 +458,14 @@ fn shadow_catalog_interop_preserves_integrity_and_doctor_health() {
         .and_then(Value::as_i64)
     {
         let id_str = first_id.to_string();
-        let mut add_args = vec![
-            "--db",
+        let add_report = run_catalog_mut_json(
             db_s,
-            "--json",
-            "tag",
-            "add",
-            "__digikam_cli_shadow_interop_test__",
-            &id_str,
-        ];
-        if !is_v17 {
-            add_args.push("--force");
-        }
-        let add_report = run_bin_json(add_args);
+            &["tag", "add", "__digikam_cli_shadow_interop_test__", &id_str],
+            is_v17,
+        );
         assert_eq!(add_report["committed"], true);
 
-        let mut undo_args = vec!["--db", db_s, "--json", "undo", "--last"];
-        if !is_v17 {
-            undo_args.push("--force");
-        }
-        let undo_report = run_bin_json(undo_args);
+        let undo_report = run_catalog_mut_json(db_s, &["undo", "--last"], is_v17);
         assert_eq!(undo_report["committed"], true);
     }
 
