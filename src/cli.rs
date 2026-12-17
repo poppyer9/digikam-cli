@@ -242,7 +242,7 @@ pub struct Cli {
     )]
     pub db: Option<PathBuf>,
 
-    /// Path to external Operation Journal (defaults to <db>.oplog.jsonl)
+    /// Path to external Operation Journal (defaults to `<db>.oplog.jsonl`)
     #[arg(
         long,
         global = true,

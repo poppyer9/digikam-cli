@@ -3,6 +3,11 @@ name = "digikam-cli"
 version = "0.1.0"
 edition = "2021"
 description = "Headless Rust CLI for digiKam's Core Database (digikam4.db, schema v17)"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/poppyer9/digikam-cli"
+keywords = ["digikam", "sqlite", "cli", "photos", "nas"]
+categories = ["command-line-utilities", "multimedia::images"]
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
