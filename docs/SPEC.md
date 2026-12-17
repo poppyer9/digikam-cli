@@ -99,4 +99,3 @@ Build `digikam-cli`, a standalone, single-binary Rust CLI (compilable as a stati
 ## Further Notes
 
 - Multi-client usage in v1 assumes a single-writer check-out/check-in workflow (run `relocate` / WAL checkpoint before copying `digikam4.db` between machines).
-- On the development Mac mini host, Cargo caches and build artifacts are already globally routed to `/mnt/usb-scratch`; non-interactive agent build shells should source the scratch env script before running `cargo`.
