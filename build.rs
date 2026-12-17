@@ -5,6 +5,7 @@ fn git_output(manifest_dir: &Path, args: &[&str]) -> Option<String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(manifest_dir)
+        .env("TZ", "UTC0")
         .args(args)
         .output()
         .ok()?;
@@ -27,40 +28,28 @@ fn git_path(manifest_dir: &Path, rel: &str) -> Option<PathBuf> {
     abs.exists().then_some(abs)
 }
 
-fn format_build_version(pkg_version: &str, count: &str, sha: &str) -> Option<String> {
-    if count.is_empty() || !count.bytes().all(|b| b.is_ascii_digit()) || sha.is_empty() {
+fn format_build_version(pkg_version: &str, date: &str, sha: &str) -> Option<String> {
+    if date.len() != 8 || !date.bytes().all(|b| b.is_ascii_digit()) || sha.is_empty() {
         return None;
     }
-    Some(format!("{pkg_version}+{count}.{sha}"))
-}
-
-fn parse_describe_long(describe: &str) -> Option<(&str, &str, &str)> {
-    let mut parts = describe.rsplitn(3, '-');
-    let sha_part = parts.next()?;
-    let count = parts.next()?;
-    let tag = parts.next()?;
-    let sha = sha_part.strip_prefix('g')?;
-    Some((tag, count, sha))
+    Some(format!("{pkg_version}+{date}.{sha}"))
 }
 
 fn resolve_version(
     pkg_version: &str,
-    describe_long: Option<&str>,
-    rev_count: Option<&str>,
+    exact_tag: Option<&str>,
+    commit_date: Option<&str>,
     short_sha: Option<&str>,
 ) -> String {
-    if let Some((tag, count, sha)) = describe_long.and_then(parse_describe_long) {
-        if count == "0" && tag.strip_prefix('v').unwrap_or(tag) == pkg_version {
+    if let Some(tag) = exact_tag {
+        if tag.strip_prefix('v').unwrap_or(tag) == pkg_version {
             return pkg_version.to_string();
-        }
-        if let Some(version) = format_build_version(pkg_version, count, sha) {
-            return version;
         }
     }
 
-    rev_count
+    commit_date
         .zip(short_sha)
-        .and_then(|(count, sha)| format_build_version(pkg_version, count, sha))
+        .and_then(|(date, sha)| format_build_version(pkg_version, date, sha))
         .unwrap_or_else(|| pkg_version.to_string())
 }
 
@@ -85,23 +74,35 @@ fn main() {
     println!("cargo:rerun-if-changed=Cargo.toml");
     emit_git_rerun_hints(&manifest_dir);
 
-    let describe_long = git_output(
+    let exact_tag = git_output(
         &manifest_dir,
-        &["describe", "--tags", "--long", "--match", "v[0-9]*"],
+        &["describe", "--exact-match", "--tags", "--match", "v[0-9]*"],
     );
-    let (rev_count, short_sha) = if describe_long.is_none() {
+    let (commit_date, short_sha) = if exact_tag
+        .as_deref()
+        .is_some_and(|tag| tag.strip_prefix('v').unwrap_or(tag) == pkg_version)
+    {
+        (None, None)
+    } else {
         (
-            git_output(&manifest_dir, &["rev-list", "--count", "HEAD"]),
+            git_output(
+                &manifest_dir,
+                &[
+                    "show",
+                    "-s",
+                    "--format=%cd",
+                    "--date=format-local:%Y%m%d",
+                    "HEAD",
+                ],
+            ),
             git_output(&manifest_dir, &["rev-parse", "--short", "HEAD"]),
         )
-    } else {
-        (None, None)
     };
 
     let version = resolve_version(
         &pkg_version,
-        describe_long.as_deref(),
-        rev_count.as_deref(),
+        exact_tag.as_deref(),
+        commit_date.as_deref(),
         short_sha.as_deref(),
     );
     println!("cargo:rustc-env=DIGIKAM_VERSION={version}");

@@ -481,12 +481,12 @@ fn version_flag_emits_clean_semver_with_optional_build_metadata() {
         .unwrap_or_else(|| panic!("unexpected --version output: {line}"));
     let pkg = env!("CARGO_PKG_VERSION");
     if let Some(build) = ver.strip_prefix(&format!("{pkg}+")) {
-        let (count, sha) = build
+        let (date, sha) = build
             .split_once('.')
-            .unwrap_or_else(|| panic!("expected <count>.<sha> build metadata, got: {ver}"));
+            .unwrap_or_else(|| panic!("expected <YYYYMMDD>.<sha> build metadata, got: {ver}"));
         assert!(
-            !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()),
-            "invalid commit count in version: {ver}"
+            date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()),
+            "invalid commit date in version: {ver}"
         );
         assert!(
             sha.len() >= 7 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
