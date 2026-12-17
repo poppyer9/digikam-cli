@@ -1,85 +1,89 @@
 # digikam-cli
 
-Headless Rust CLI for [digiKam](https://www.digikam.org/)'s Core Database (`digikam4.db`, schema v17) — built for fast, low-RAM NAS indexing, clean cross-device relocation, and reversible agent-friendly library management.
+Agent-native, safety-first Rust CLI for [digiKam](https://www.digikam.org/)'s Core Database (`digikam4.db`, schema v17) — designed for reversible AI-agent library curation, full desktop digiKam compatibility, and low-RAM headless NAS indexing.
 
-## Why
+## 1. Agent-Native & Safety-First
 
-- **Headless NAS indexing:** Runs directly on a 4 GB TrueNAS / Linux appliance as a single static `x86_64-unknown-linux-musl` binary with bundled SQLite (`rusqlite`) and zero mandatory host dependencies.
-- **Desktop digiKam parity:** Initializes exact schema v17 DDL, indexes, SQLite triggers, and `_Digikam_Internal_Tags_`, and computes digiKam's `uniqueHash` v3 **Content Fingerprint** (`100 KiB` + up to 5 × `25 KiB` sampled MD5) so desktop digiKam opens the **Catalog** without redundant rescans.
-- **Reversible by design:** Every mutating command supports `--dry-run` and `--backup`, executes **Catalog** writes inside explicit `BEGIN IMMEDIATE` transactions, pre-flight validates disk moves/renames with compensating rollback, and records committed mutations in an external append-only **Operation Journal** (`<db>.oplog.jsonl`) for `history` and `undo`.
-- **No permanent delete:** `digikam-cli` has no hard-delete command (move unwanted **Items** to a `/Trash` **Album** instead).
+`digikam-cli` is built so coding agents and automation scripts can inspect and organize tens of thousands of **Items** in a few deterministic calls without risking silent **Catalog** corruption or data loss:
 
-## Build & Install
-
-Requires a Rust toolchain (Edition 2021; MSRV 1.88+ for bundled SQLite). Optional: `exiftool` on `PATH` for proprietary RAW / obscure container fallback during `scan`.
+- **Structured output & token-efficient queries:** Every command supports `--json`, `--ndjson` (streaming), and `DIGIKAM_OUTPUT=json|ndjson`. `query` adds `--count`, `--ids-only`, and `--fields id,full_path,rating,tags` so agents pull only what they need.
+- **Batch pipelines without shell loops:** All item mutations (`tag add/remove`, `rate`, `label`, `caption`, `move`, `rename`) accept multiple positional IDs or `--ids-from-stdin` (newline IDs, JSON arrays, or piped `query --ndjson` objects). `move` and `rename` also accept a JSON `--manifest <FILE|->`.
+- **Dry-run & pre-flight validation:** Every mutating command supports `--dry-run`. `move` and `rename` validate every source, destination, collision, and paired `.xmp` **Sidecar** before touching disk, with compensating disk rollback on unexpected OS errors.
+- **Atomic transactions & external `undo`:** All **Catalog** writes run inside SQLite `BEGIN IMMEDIATE` transactions. Committed mutations append exact `before`/`after` records to an external **Operation Journal** (`<db>.oplog.jsonl`, leaving `digikam4.db` schema untouched) for `history` and surgical `undo <TX_ID>|--last` across both **Catalog** and disk.
+- **Strict safety guards:** Refuses writes on non-v17 schemas unless `--force` is passed, supports WAL-safe `backup <DEST>` and per-command `--backup`, and exposes **no hard-delete command** (move unwanted **Items** to a `/Trash` **Album** instead).
 
 ```bash
-# Build native release binary
-cargo build --release
+export DIGIKAM_DB=/path/to/digikam4.db
 
-# Install into ~/.cargo/bin
+# 1. Inspect counts or stream minimal fields as NDJSON
+digikam-cli query --album /2026/inbox --untagged --count --json
+digikam-cli query --album /2026/inbox --untagged --fields id,name,rating --ndjson
+
+# 2. Preview a piped batch mutation with --dry-run, then commit with --backup
+digikam-cli query --album /2026/inbox --untagged --ids-only \
+  | digikam-cli tag add Inbox/NeedsReview --ids-from-stdin --dry-run
+
+digikam-cli move --to /2026/tokyo --create-album --backup 101 102
+
+# 3. Audit and reverse any committed change (Catalog + disk)
+digikam-cli history --limit 5
+digikam-cli undo --last --dry-run
+```
+
+## 2. digiKam Compatibility
+
+- **Exact schema v17 fidelity:** `init` creates digiKam's exact SQLite tables, indexes, cascade/closure triggers (`insert_tagstree`, `move_tagstree`, `delete_tagstree`, `delete_image`, `delete_album`, `delete_tag`, `delete_albumroot`), `Settings`, and `_Digikam_Internal_Tags_` (pick/color labels).
+- **`uniqueHash` v3 & rescan avoidance:** `scan` computes digiKam's exact **Content Fingerprint** (first `100 KiB` + up to 5 × `25 KiB` sampled MD5 paired with `fileSize`), reads `.xmp` **Sidecars**, and stores `max(file_mtime, sidecar_mtime)` in UTC ISO-8601 so desktop digiKam opens the **Catalog** without redundant rescans.
+- **Cross-device `relocate`:** Checkpoints and truncates the SQLite WAL (`PRAGMA wal_checkpoint(TRUNCATE)`) and rewrites `AlbumRoots` (`network`, `local-uuid`, `local-path`, plus `caseSensitivity`) cleanly between machines.
+- **Health checks (`doctor`):** Verifies `PRAGMA integrity_check`, schema version, WAL state, orphaned rows, broken **Collection Root** paths, and duplicate **Content Fingerprints**.
+
+## 3. Headless NAS Deployment
+
+- **Single static binary, ~15–30 MB RAM:** Compiles to a zero-dependency `x86_64-unknown-linux-musl` binary with bundled SQLite (`rusqlite`) — suitable for 4 GB RAM TrueNAS / ZFS appliances without Qt, KDE, Docker, or Perl dependencies.
+- **Native Rust parsers + optional `exiftool`:** Parses JPEG, TIFF, PNG, HEIF/AVIF, MP4/MOV, and `.xmp` natively across worker threads (`--jobs`), with optional persistent `exiftool -stay_open` fallback for proprietary RAW or obscure formats (`--no-exiftool` / `--exiftool-only`).
+
+### Build & Install
+
+Requires Rust (Edition 2021; MSRV 1.88+ for bundled SQLite).
+
+```bash
+# Native release build or local install
+cargo build --release
 cargo install --path .
 
-# Build static zero-dependency Linux binary (e.g. for TrueNAS)
+# Static zero-dependency Linux binary (e.g. for TrueNAS)
 rustup target add x86_64-unknown-linux-musl
 cargo build --release --target x86_64-unknown-linux-musl
 ```
 
-## Quick Start
-
-### 1. Index on a NAS & Relocate for Desktop
+### NAS Scan → Desktop Relocate Example
 
 ```bash
-# Create an empty schema v17 Catalog and scan a Collection Root
 digikam-cli init /mnt/pool/digikam/digikam4.db
 digikam-cli --db /mnt/pool/digikam/digikam4.db scan /mnt/pool/photos
-
-# Verify SQLite integrity, schema version, WAL state, and paths
 digikam-cli --db /mnt/pool/digikam/digikam4.db doctor
 
-# Checkpoint WAL and rewrite the Collection Root for a desktop mount before copying
+# Prepare the Catalog for a desktop SMB/NFS mount before copying
 digikam-cli --db /mnt/pool/digikam/digikam4.db relocate \
   --from /mnt/pool/photos \
   --to /Volumes/photos \
   --type network
 ```
 
-### 2. Query, Batch-Organize & Undo
-
-```bash
-export DIGIKAM_DB=/path/to/digikam4.db
-
-# Inspect albums, tags, duplicates, and summary stats
-digikam-cli stats
-digikam-cli albums
-digikam-cli duplicates --json
-
-# Pipe query results into batch tagging or move with --dry-run first
-digikam-cli query --album /2026/inbox --untagged --ids-only \
-  | digikam-cli tag add Inbox/NeedsReview --ids-from-stdin --dry-run
-
-# Move Items (and paired .xmp Sidecars) to another Album, then inspect or undo
-digikam-cli move --to /2026/tokyo --create-album 101 102
-digikam-cli history --limit 5
-digikam-cli undo --last --dry-run
-```
-
-## Command Overview
+## Command & Exit Code Reference
 
 Global options: `--db <PATH>` (`DIGIKAM_DB`), `--oplog <PATH>`, `--json`, `--ndjson`, `-q`/`--quiet`, `--force`.
 Environment variables: `DIGIKAM_DB` (default `digikam4.db` path), `DIGIKAM_OUTPUT` (`table`, `json`, or `ndjson`).
 
 | Group | Commands | Notes |
 | :--- | :--- | :--- |
-| **Lifecycle** | `init`, `scan`, `relocate`, `backup`, `doctor` | Strict schema v17 guard on writes unless `--force`; `relocate` supports `--type network \| local-uuid \| local-path` |
 | **Inspect** | `albums`, `tags`, `stats`, `duplicates`, `query` | `query` supports `--album`, `--tag`, `--rating`, `--unrated`, `--pick`, `--color`, `--after`/`--before`, `--camera`, `--has-gps`, `--duplicates`, `--untagged`, `--count`, `--ids-only`, `--fields` |
 | **Catalog Mutate** | `tag {create,rename,move,add,remove}`, `rate`, `label`, `caption` | Batch targeting via positional IDs or `--ids-from-stdin`; supports `--dry-run` and `--backup` |
 | **Disk + Catalog** | `move`, `rename` | Supports `--to` / `<ID> <NEW_NAME>` or JSON `--manifest <FILE\|->`; moves paired `.xmp` **Sidecars** alongside |
 | **Journal** | `history`, `undo` | Inspect committed transactions and reverse individual or `--last` mutations across **Catalog** and disk |
+| **Lifecycle** | `init`, `scan`, `relocate`, `backup`, `doctor` | Strict schema v17 guard on writes unless `--force`; `relocate` supports `--type network \| local-uuid \| local-path` |
 
-### Exit Codes
-
-| Code | Meaning |
+| Exit Code | Meaning |
 | :--- | :--- |
 | `0` | Success |
 | `1` | General, integrity, I/O, or SQLite error |
