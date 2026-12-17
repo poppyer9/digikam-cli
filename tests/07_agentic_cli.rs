@@ -465,3 +465,34 @@ fn consistency_fixes_multi_root_query_move_create_album_dry_run_and_history_labe
         "expected 2 created_albums (one per root): {created:?}"
     );
 }
+
+#[test]
+fn version_flag_emits_clean_semver_with_optional_build_metadata() {
+    let bin = env!("CARGO_BIN_EXE_digikam-cli");
+    let out = std::process::Command::new(bin)
+        .arg("--version")
+        .output()
+        .expect("run digikam-cli --version");
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).expect("utf8 stdout");
+    let line = stdout.trim();
+    let ver = line
+        .strip_prefix("digikam-cli ")
+        .unwrap_or_else(|| panic!("unexpected --version output: {line}"));
+    let pkg = env!("CARGO_PKG_VERSION");
+    if let Some(build) = ver.strip_prefix(&format!("{pkg}+")) {
+        let (count, sha) = build
+            .split_once('.')
+            .unwrap_or_else(|| panic!("expected <count>.<sha> build metadata, got: {ver}"));
+        assert!(
+            !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()),
+            "invalid commit count in version: {ver}"
+        );
+        assert!(
+            sha.len() >= 7 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid commit sha in version: {ver}"
+        );
+    } else {
+        assert_eq!(ver, pkg, "unexpected --version string: {ver}");
+    }
+}

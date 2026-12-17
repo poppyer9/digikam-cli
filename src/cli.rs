@@ -227,7 +227,7 @@ impl From<CliRelocateType> for crate::relocate::RelocateType {
 #[derive(Debug, Parser)]
 #[command(
     name = "digikam-cli",
-    version,
+    version = env!("DIGIKAM_VERSION"),
     about = "Headless Rust CLI for digiKam's Core Database (digikam4.db, schema v17)",
     after_help = "Environment:\n  DIGIKAM_DB      Default path to digikam4.db (overridden by --db)\n  DIGIKAM_OUTPUT  Default output format: table, json, or ndjson (overridden by --json/--ndjson)"
 )]
