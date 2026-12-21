@@ -2292,4 +2292,46 @@ mod tests {
         assert_eq!(current_handler(libc::SIGINT), before_int);
         assert_eq!(current_handler(libc::SIGTERM), before_term);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_disk_plan_rolls_back_first_created_dir_when_second_mkdir_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let src_dir = tmp.path().join("src");
+        let ro_parent = tmp.path().join("ro_parent");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&ro_parent).unwrap();
+        let src_file = src_dir.join("one.png");
+        fs::write(&src_file, b"one").unwrap();
+
+        let ok_new_dir = tmp.path().join("first_created");
+        let blocked_dir = ro_parent.join("blocked_child");
+
+        fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o555)).unwrap();
+        let plan = DiskPlan {
+            dirs_to_create: vec![ok_new_dir.clone(), blocked_dir.clone()],
+            renames: vec![DiskRenameStep {
+                src: src_file.clone(),
+                dst: ok_new_dir.join("one.png"),
+            }],
+        };
+        let err = execute_disk_plan(&plan)
+            .err()
+            .expect("expected mkdir failure on second dirs_to_create entry");
+        fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let msg = err.to_string();
+        assert!(msg.contains("Failed to create directory"), "got: {msg}");
+        assert!(
+            !ok_new_dir.exists(),
+            "earlier created directory must be removed on rollback"
+        );
+        assert!(!blocked_dir.exists());
+        assert!(
+            src_file.is_file(),
+            "zero files must be moved when mkdir fails"
+        );
+    }
 }
