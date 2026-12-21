@@ -321,6 +321,7 @@ dependencies = [
  "globset",
  "imagesize",
  "kamadak-exif",
+ "libc",
  "md-5",
  "proptest",
  "rayon",

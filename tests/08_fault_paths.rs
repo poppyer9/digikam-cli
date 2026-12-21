@@ -537,3 +537,66 @@ fn readonly_and_unreadable_albums_abort_cleanly() {
         "existing Catalog must remain untouched on walk failure"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn non_executable_0666_album_is_rejected_in_preflight_including_dry_run() {
+    let (_tmp, db, root, item_id) = setup_scanned_catalog();
+    let db_str = db.to_str().unwrap();
+    let oplog_path = PathBuf::from(format!("{db_str}.oplog.jsonl"));
+    let album_b = root.join("album_b");
+    let id_str = item_id.to_string();
+
+    // 0o666 has write bits set (so Permissions::readonly() == false), but lacks +x (X_OK).
+    fs::set_permissions(&album_b, PermissionsExt::from_mode(0o666)).unwrap();
+    let dry_move = run_bin(
+        &[
+            "--db",
+            db_str,
+            "--json",
+            "move",
+            "--to",
+            "/album_b",
+            "--dry-run",
+            &id_str,
+        ],
+        &[],
+    );
+    let real_move = run_bin(
+        &[
+            "--db", db_str, "--json", "move", "--to", "/album_b", &id_str,
+        ],
+        &[],
+    );
+    let album_move = run_bin(
+        &[
+            "--db",
+            db_str,
+            "--json",
+            "album",
+            "move",
+            "/album_a",
+            "--to",
+            "/album_b/moved",
+        ],
+        &[],
+    );
+    fs::set_permissions(&album_b, PermissionsExt::from_mode(0o755)).unwrap();
+
+    for (label, out) in [
+        ("move --dry-run", dry_move),
+        ("move", real_move),
+        ("album move", album_move),
+    ] {
+        assert!(
+            !out.status.success(),
+            "{label} must reject 0o666 destination dir in pre-flight"
+        );
+        let err_json: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(err_json["code"], "IO_ERROR", "{label} stderr={err_json}");
+    }
+
+    assert!(root.join("album_a/shot.png").is_file());
+    assert!(!album_b.join("shot.png").exists());
+    assert!(!oplog_path.exists());
+}

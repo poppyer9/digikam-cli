@@ -315,22 +315,85 @@ fn ensure_dir_writable(dir: &Path, role: &str) -> Result<(), CliError> {
             dir.display()
         )));
     }
-    if fs::metadata(dir)?.permissions().readonly() {
-        return Err(CliError::Io(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!("{role} directory '{}' is read-only", dir.display()),
-        )));
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let c_path = CString::new(dir.as_os_str().as_bytes()).map_err(|_| {
+            CliError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{role} directory '{}' contains a NUL byte", dir.display()),
+            ))
+        })?;
+        // SAFETY: `c_path` is a valid NUL-terminated buffer alive for the call duration.
+        let rc = unsafe {
+            libc::faccessat(
+                libc::AT_FDCWD,
+                c_path.as_ptr(),
+                libc::W_OK | libc::X_OK,
+                libc::AT_EACCESS,
+            )
+        };
+        if rc != 0 {
+            let os_err = std::io::Error::last_os_error();
+            return Err(CliError::Io(std::io::Error::new(
+                os_err.kind(),
+                format!(
+                    "{role} directory '{}' is not writable: {os_err}",
+                    dir.display()
+                ),
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if fs::metadata(dir)?.permissions().readonly() {
+            return Err(CliError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{role} directory '{}' is read-only", dir.display()),
+            )));
+        }
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn ensure_same_device_ids(
+    src_dir: &Path,
+    src_dev: u64,
+    dst_anchor: &Path,
+    dst_dev: u64,
+) -> Result<(), CliError> {
+    if src_dev != dst_dev {
+        return Err(CliError::Io(std::io::Error::other(format!(
+            "Cross-filesystem move is not supported (EXDEV): '{}' (dev {src_dev}) and '{}' (dev {dst_dev}) are on different devices",
+            src_dir.display(),
+            dst_anchor.display()
+        ))));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn cached_dir_dev(dir: &Path, dev_cache: &mut HashMap<PathBuf, u64>) -> Result<u64, CliError> {
+    use std::os::unix::fs::MetadataExt;
+    if let Some(&dev) = dev_cache.get(dir) {
+        return Ok(dev);
+    }
+    let dev = fs::metadata(dir)?.dev();
+    dev_cache.insert(dir.to_path_buf(), dev);
+    Ok(dev)
 }
 
 fn ensure_dir_writable_or_creatable(
     dir: &Path,
     create_flag: bool,
     flag_hint: &str,
-) -> Result<(), CliError> {
+) -> Result<PathBuf, CliError> {
     if dir.exists() {
-        return ensure_dir_writable(dir, "Destination");
+        ensure_dir_writable(dir, "Destination")?;
+        return Ok(dir.to_path_buf());
     }
 
     if !create_flag {
@@ -343,7 +406,8 @@ fn ensure_dir_writable_or_creatable(
     let mut cur = dir.parent();
     while let Some(p) = cur {
         if p.exists() {
-            return ensure_dir_writable(p, "Parent");
+            ensure_dir_writable(p, "Parent")?;
+            return Ok(p.to_path_buf());
         }
         cur = p.parent();
     }
@@ -425,6 +489,12 @@ fn validate_and_build_disk_plan(
 ) -> Result<DiskPlan, CliError> {
     let mut dirs_to_create = Vec::new();
     let mut seen_dirs_to_create = HashSet::new();
+    let mut checked_src_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut checked_dst_dirs: HashMap<PathBuf, PathBuf> = HashMap::new();
+    #[cfg(unix)]
+    let mut dir_dev_cache: HashMap<PathBuf, u64> = HashMap::new();
+    #[cfg(unix)]
+    let mut checked_dev_pairs: HashSet<(PathBuf, PathBuf)> = HashSet::new();
 
     for item in items {
         if fs::symlink_metadata(&item.src_path).is_err() {
@@ -445,11 +515,27 @@ fn validate_and_build_disk_plan(
             }
         }
         let src_dir = item.src_path.parent().unwrap_or_else(|| Path::new("."));
-        ensure_dir_writable(src_dir, "Source")?;
+        if checked_src_dirs.insert(src_dir.to_path_buf()) {
+            ensure_dir_writable(src_dir, "Source")?;
+        }
         let dst_dir = item.dst_path.parent().unwrap_or_else(|| Path::new("."));
-        ensure_dir_writable_or_creatable(dst_dir, create_album, "--create-album")?;
-        if !dst_dir.exists() && seen_dirs_to_create.insert(dst_dir.to_path_buf()) {
-            dirs_to_create.push(dst_dir.to_path_buf());
+        let dst_anchor = match checked_dst_dirs.get(dst_dir) {
+            Some(anchor) => anchor.clone(),
+            None => {
+                let anchor =
+                    ensure_dir_writable_or_creatable(dst_dir, create_album, "--create-album")?;
+                if !dst_dir.exists() && seen_dirs_to_create.insert(dst_dir.to_path_buf()) {
+                    dirs_to_create.push(dst_dir.to_path_buf());
+                }
+                checked_dst_dirs.insert(dst_dir.to_path_buf(), anchor.clone());
+                anchor
+            }
+        };
+        #[cfg(unix)]
+        if checked_dev_pairs.insert((src_dir.to_path_buf(), dst_anchor.clone())) {
+            let src_dev = cached_dir_dev(src_dir, &mut dir_dev_cache)?;
+            let dst_dev = cached_dir_dev(&dst_anchor, &mut dir_dev_cache)?;
+            ensure_same_device_ids(src_dir, src_dev, &dst_anchor, dst_dev)?;
         }
     }
 
@@ -1218,7 +1304,14 @@ fn validate_and_plan_album_move(
     }
 
     let dst_parent = dst_dir.parent().unwrap_or(input.root_path);
-    ensure_dir_writable_or_creatable(dst_parent, input.create_parents, "--create-parents")?;
+    let dst_anchor =
+        ensure_dir_writable_or_creatable(dst_parent, input.create_parents, "--create-parents")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let dst_dev = fs::metadata(&dst_anchor)?.dev();
+        ensure_same_device_ids(&src_dir, src_meta.dev(), &dst_anchor, dst_dev)?;
+    }
     if !dst_parent.exists() && !plan.dirs_to_create.iter().any(|d| d == dst_parent) {
         plan.dirs_to_create.push(dst_parent.to_path_buf());
     }
@@ -1910,5 +2003,53 @@ mod tests {
         assert!(src2.is_file());
         assert!(!dst1.exists());
         assert!(!new_dir.exists(), "newly created Trash dir must be removed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_dir_writable_rejects_readonly_0555_and_non_executable_0666_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ro_dir = tmp.path().join("ro_0555");
+        let nox_dir = tmp.path().join("nox_0666");
+        let ok_dir = tmp.path().join("ok_0755");
+        fs::create_dir_all(&ro_dir).unwrap();
+        fs::create_dir_all(&nox_dir).unwrap();
+        fs::create_dir_all(&ok_dir).unwrap();
+
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(&nox_dir, fs::Permissions::from_mode(0o666)).unwrap();
+
+        // Confirm Permissions::readonly() genuinely misses 0o666 on Unix.
+        assert!(!fs::metadata(&nox_dir).unwrap().permissions().readonly());
+
+        let ro_err = ensure_dir_writable(&ro_dir, "Destination").unwrap_err();
+        let nox_err = ensure_dir_writable(&nox_dir, "Destination").unwrap_err();
+        let ok_res = ensure_dir_writable(&ok_dir, "Destination");
+
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&nox_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(matches!(ro_err, CliError::Io(_)), "got {ro_err:?}");
+        assert!(matches!(nox_err, CliError::Io(_)), "got {nox_err:?}");
+        assert!(ok_res.is_ok(), "0o755 dir must pass: {ok_res:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_same_device_ids_accepts_equal_and_rejects_mismatch() {
+        let src = Path::new("/mnt/a/album1");
+        let dst = Path::new("/mnt/b/album2");
+        assert!(ensure_same_device_ids(src, 42, dst, 42).is_ok());
+
+        let err = ensure_same_device_ids(src, 42, dst, 99).unwrap_err();
+        assert!(matches!(err, CliError::Io(_)), "got {err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("EXDEV"), "missing EXDEV in error: {msg}");
+        assert!(
+            msg.contains("42") && msg.contains("99"),
+            "missing devs: {msg}"
+        );
     }
 }
