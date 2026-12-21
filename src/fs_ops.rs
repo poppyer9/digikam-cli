@@ -1446,6 +1446,11 @@ fn validate_and_plan_album_move(
     }
 
     let dst_parent = dst_dir.parent().unwrap_or(input.root_path);
+    if src_parent != dst_parent {
+        // Cross-parent directory rename(2) updates `..` inside `src_dir`, which requires
+        // write permission on `src_dir` itself on POSIX systems.
+        ensure_dir_writable(&src_dir, "Source Album")?;
+    }
     let dst_anchor =
         ensure_dir_writable_or_creatable(dst_parent, input.create_parents, "--create-parents")?;
     #[cfg(unix)]

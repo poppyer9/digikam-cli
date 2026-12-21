@@ -513,6 +513,37 @@ fn readonly_and_unreadable_albums_abort_cleanly() {
     assert!(root.join("album_a/shot.png").is_file());
     assert!(!oplog_path.exists());
 
+    // 1b. Read-only source Album (0o555) blocks forward `rename` (both real and --dry-run) at pre-flight
+    let album_a = root.join("album_a");
+    let id_str = item_id.to_string();
+    fs::set_permissions(&album_a, PermissionsExt::from_mode(0o555)).unwrap();
+    let ro_rename_dry = run_bin(
+        &[
+            "--db",
+            db_str,
+            "--json",
+            "rename",
+            &id_str,
+            "renamed.png",
+            "--dry-run",
+        ],
+        &[],
+    );
+    let ro_rename = run_bin(
+        &["--db", db_str, "--json", "rename", &id_str, "renamed.png"],
+        &[],
+    );
+    fs::set_permissions(&album_a, PermissionsExt::from_mode(0o755)).unwrap();
+    assert_err_code(
+        &ro_rename_dry,
+        "IO_ERROR",
+        "rename --dry-run in 0o555 album",
+    );
+    assert_err_code(&ro_rename, "IO_ERROR", "rename in 0o555 album");
+    assert!(album_a.join("shot.png").is_file());
+    assert!(!album_a.join("renamed.png").exists());
+    assert!(!oplog_path.exists());
+
     // 2. Unreadable Album (0o000) aborts `scan` before BEGIN IMMEDIATE with zero partial rows
     let locked_album = root.join("locked_album");
     fs::create_dir_all(&locked_album).unwrap();
@@ -804,6 +835,106 @@ fn album_move_and_rename_preserve_subtree_on_busy_readonly_and_unwritable_parent
             &format!("album rename ro parent mode {mode:#o}"),
         );
     }
+
+    // 2b. Read-only source Album itself (0o555) blocks cross-parent `album move` (including
+    //     --create-parents) at pre-flight without creating parent directories, while same-parent
+    //     `album rename` still succeeds (POSIX rename(2) does not rewrite `..` within same parent).
+    let album_a = root.join("album_a");
+    let db_before = fs::read(&db).unwrap();
+    fs::set_permissions(&album_a, PermissionsExt::from_mode(0o555)).unwrap();
+    let cross_parent_ro_src = run_bin(
+        &[
+            "--db",
+            db_str,
+            "--json",
+            "album",
+            "move",
+            "/album_a",
+            "--to",
+            "/album_b/moved_a",
+        ],
+        &[],
+    );
+    let cross_parent_create_ro_src = run_bin(
+        &[
+            "--db",
+            db_str,
+            "--json",
+            "album",
+            "move",
+            "/album_a",
+            "--to",
+            "/new_parent/moved_a",
+            "--create-parents",
+        ],
+        &[],
+    );
+    // Assert zero disk, DB, and oplog changes before testing same-parent rename.
+    let db_after_ro_cross = fs::read(&db).unwrap();
+    let oplog_after_ro_cross = fs::read_to_string(&oplog_path).unwrap();
+
+    let same_parent_ro_rename = run_bin(
+        &[
+            "--db",
+            db_str,
+            "--json",
+            "album",
+            "rename",
+            "/album_a",
+            "album_a_tmp",
+        ],
+        &[],
+    );
+    let restore_ro_rename = if same_parent_ro_rename.status.success() {
+        let out = run_bin(
+            &[
+                "--db",
+                db_str,
+                "--json",
+                "album",
+                "rename",
+                "/album_a_tmp",
+                "album_a",
+            ],
+            &[],
+        );
+        fs::set_permissions(&album_a, PermissionsExt::from_mode(0o755)).unwrap();
+        Some(out)
+    } else {
+        fs::set_permissions(&album_a, PermissionsExt::from_mode(0o755)).unwrap();
+        None
+    };
+
+    assert_err_code(
+        &cross_parent_ro_src,
+        "IO_ERROR",
+        "cross-parent album move with 0o555 source",
+    );
+    assert_err_code(
+        &cross_parent_create_ro_src,
+        "IO_ERROR",
+        "cross-parent album move --create-parents with 0o555 source",
+    );
+    assert!(
+        !root.join("new_parent").exists(),
+        "pre-flight must not create --create-parents dir when source album is 0o555"
+    );
+    assert!(!root.join("album_b/moved_a").exists());
+    assert_eq!(db_after_ro_cross, db_before);
+    assert_eq!(oplog_after_ro_cross, oplog_before);
+    assert!(
+        same_parent_ro_rename.status.success(),
+        "same-parent album rename of 0o555 dir must succeed: {}",
+        String::from_utf8_lossy(&same_parent_ro_rename.stderr)
+    );
+    assert!(
+        restore_ro_rename
+            .as_ref()
+            .is_some_and(|o| o.status.success()),
+        "restoring same-parent renamed album failed"
+    );
+    // Re-snapshot oplog_before after the two intentional same-parent rename round-trips.
+    let oplog_before = fs::read_to_string(&oplog_path).unwrap();
 
     // 3. SQLITE_BUSY and read-only Catalog (0o444) preserve nested subtree & descendants
     let (release_tx, holder) = spawn_lock_holder(&db, "BEGIN IMMEDIATE;");
