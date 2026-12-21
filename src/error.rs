@@ -63,6 +63,9 @@ impl CliError {
             CliError::NotFound(msg) if msg.contains("--create-album") => {
                 Some("Pass --create-album to create missing destination Albums")
             }
+            CliError::NotFound(msg) if msg.contains("--create-parents") => {
+                Some("Pass --create-parents to create missing destination parent Albums")
+            }
             CliError::AlreadyExists(msg) if msg.contains("--force") => {
                 Some("Pass --force to overwrite the existing target")
             }

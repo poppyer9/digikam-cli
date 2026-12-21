@@ -595,6 +595,59 @@ pub enum Command {
         #[command(flatten)]
         mutation: MutationFlags,
     },
+    /// Move or rename an entire Album directory (and its sub-albums) on disk and in Catalog
+    Album {
+        #[command(subcommand)]
+        action: AlbumCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AlbumCommand {
+    /// Move an Album directory (and all sub-albums) to a new path within the same Collection Root
+    #[command(
+        after_help = "Examples:\n  digikam-cli album move /2026/inbox --to /2026/archive/inbox --create-parents --dry-run\n  digikam-cli album move /2025/trip --to /Archive/2025-trip --create-parents"
+    )]
+    Move {
+        /// Existing Album path (e.g. /2026/inbox)
+        #[arg(value_name = "ALBUM_PATH")]
+        album_path: String,
+
+        /// Destination Album path within the same Collection Root (must not already exist)
+        #[arg(long, value_name = "DEST_ALBUM_PATH")]
+        to: String,
+
+        /// Collection Root ID to disambiguate when multiple roots share the same Album path
+        #[arg(long, value_name = "ROOT_ID")]
+        root: Option<i64>,
+
+        /// Create missing destination parent directories on disk and in Catalog
+        #[arg(long)]
+        create_parents: bool,
+
+        #[command(flatten)]
+        mutation: MutationFlags,
+    },
+    /// Rename an Album directory in place (preserving all Item IDs, tags, ratings, and sub-albums)
+    #[command(
+        after_help = "Examples:\n  digikam-cli album rename /2026/trip 2026-05-tokyo --dry-run\n  digikam-cli album rename /2026/trip 2026-05-tokyo"
+    )]
+    Rename {
+        /// Existing Album path (e.g. /2026/trip)
+        #[arg(value_name = "ALBUM_PATH")]
+        album_path: String,
+
+        /// New directory name (single segment without '/')
+        #[arg(value_name = "NEW_NAME")]
+        new_name: String,
+
+        /// Collection Root ID to disambiguate when multiple roots share the same Album path
+        #[arg(long, value_name = "ROOT_ID")]
+        root: Option<i64>,
+
+        #[command(flatten)]
+        mutation: MutationFlags,
+    },
 }
 
 #[derive(Debug, Subcommand)]

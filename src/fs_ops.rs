@@ -307,14 +307,18 @@ fn ensure_dir_writable(dir: &Path, role: &str) -> Result<(), CliError> {
     Ok(())
 }
 
-fn ensure_dir_writable_or_creatable(dir: &Path, create_album: bool) -> Result<(), CliError> {
+fn ensure_dir_writable_or_creatable(
+    dir: &Path,
+    create_flag: bool,
+    flag_hint: &str,
+) -> Result<(), CliError> {
     if dir.exists() {
         return ensure_dir_writable(dir, "Destination");
     }
 
-    if !create_album {
+    if !create_flag {
         return Err(CliError::NotFound(format!(
-            "Destination directory '{}' does not exist on disk (pass --create-album to create it)",
+            "Destination directory '{}' does not exist on disk (pass {flag_hint} to create it)",
             dir.display()
         )));
     }
@@ -426,7 +430,7 @@ fn validate_and_build_disk_plan(
         let src_dir = item.src_path.parent().unwrap_or_else(|| Path::new("."));
         ensure_dir_writable(src_dir, "Source")?;
         let dst_dir = item.dst_path.parent().unwrap_or_else(|| Path::new("."));
-        ensure_dir_writable_or_creatable(dst_dir, create_album)?;
+        ensure_dir_writable_or_creatable(dst_dir, create_album, "--create-album")?;
         if !dst_dir.exists() && seen_dirs_to_create.insert(dst_dir.to_path_buf()) {
             dirs_to_create.push(dst_dir.to_path_buf());
         }
@@ -988,8 +992,328 @@ pub fn mutate_rename_manifest(
     mutate_rename_targets(db_path, command, &targets, opts, stderr)
 }
 
+#[derive(Debug, Clone)]
+struct AlbumLocation {
+    album_id: i64,
+    album_root_id: i64,
+    album_rel: String,
+    root_path: PathBuf,
+}
+
+fn escape_like_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn album_descendant_like_pattern(album_rel: &str) -> String {
+    format!("{}/%", escape_like_pattern(album_rel))
+}
+
+fn album_parent_rel(album_rel: &str) -> &str {
+    match album_rel.rsplit_once('/') {
+        Some(("", _)) | None => "/",
+        Some((parent, _)) => parent,
+    }
+}
+
+fn resolve_root_path_by_id(conn: &Connection, album_root_id: i64) -> Result<PathBuf, CliError> {
+    let row: Option<(Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT identifier, specificPath FROM AlbumRoots WHERE id = ?1",
+            [album_root_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((ident, spec)) = row else {
+        return Err(CliError::NotFound(format!(
+            "Collection Root #{album_root_id} not found in Catalog"
+        )));
+    };
+    let root_str = resolve_album_root_path(ident.as_deref(), spec.as_deref()).ok_or_else(|| {
+        CliError::NotFound(format!(
+            "Cannot resolve Collection Root #{album_root_id} path on disk"
+        ))
+    })?;
+    Ok(PathBuf::from(root_str))
+}
+
+fn resolve_album_location(
+    conn: &Connection,
+    album_rel: &str,
+    root_id_opt: Option<i64>,
+) -> Result<AlbumLocation, CliError> {
+    type AlbumRow = (i64, i64, Option<String>, Option<String>);
+    let mut matches: Vec<AlbumRow> = Vec::new();
+    if let Some(root_id) = root_id_opt {
+        if let Some(row) = conn
+            .query_row(
+                "SELECT a.id, a.albumRoot, ar.identifier, ar.specificPath
+                 FROM Albums a
+                 JOIN AlbumRoots ar ON ar.id = a.albumRoot
+                 WHERE a.relativePath = ?1 AND a.albumRoot = ?2",
+                params![album_rel, root_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?
+        {
+            matches.push(row);
+        }
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT a.id, a.albumRoot, ar.identifier, ar.specificPath
+             FROM Albums a
+             JOIN AlbumRoots ar ON ar.id = a.albumRoot
+             WHERE a.relativePath = ?1
+             ORDER BY a.albumRoot ASC",
+        )?;
+        let rows = stmt.query_map([album_rel], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
+        for row in rows {
+            matches.push(row?);
+        }
+    }
+
+    if matches.is_empty() {
+        return match root_id_opt {
+            Some(rid) => Err(CliError::NotFound(format!(
+                "Album '{album_rel}' not found in Collection Root #{rid}"
+            ))),
+            None => Err(CliError::NotFound(format!(
+                "Album '{album_rel}' not found in Catalog"
+            ))),
+        };
+    }
+
+    if matches.len() > 1 {
+        let root_ids: Vec<String> = matches
+            .iter()
+            .map(|(_, rid, _, _)| format!("#{rid}"))
+            .collect();
+        return Err(CliError::Usage(format!(
+            "Album '{album_rel}' exists in multiple Collection Roots ({}); pass --root <ROOT_ID> to disambiguate",
+            root_ids.join(", ")
+        )));
+    }
+
+    let (album_id, album_root_id, ident, spec) = matches.remove(0);
+    let root_str = resolve_album_root_path(ident.as_deref(), spec.as_deref()).ok_or_else(|| {
+        CliError::NotFound(format!(
+            "Cannot resolve Collection Root #{album_root_id} path on disk"
+        ))
+    })?;
+
+    Ok(AlbumLocation {
+        album_id,
+        album_root_id,
+        album_rel: album_rel.to_string(),
+        root_path: PathBuf::from(root_str),
+    })
+}
+
+fn validate_album_move_paths(before_album: &str, after_album: &str) -> Result<(), CliError> {
+    if before_album == "/" || after_album == "/" {
+        return Err(CliError::Usage(
+            "Cannot move or rename Collection Root album '/'".to_string(),
+        ));
+    }
+    if after_album.starts_with(&format!("{before_album}/")) {
+        return Err(CliError::Usage(format!(
+            "Cannot move Album '{before_album}' into its own descendant '{after_album}'"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_and_plan_album_move(
+    conn: &Connection,
+    album_root_id: i64,
+    root_path: &Path,
+    before_album: &str,
+    after_album: &str,
+    create_parents: bool,
+    plan: &mut DiskPlan,
+) -> Result<(PathBuf, PathBuf), CliError> {
+    validate_album_move_paths(before_album, after_album)?;
+
+    let src_dir = join_album_dir(root_path, before_album);
+    let dst_dir = join_album_dir(root_path, after_album);
+
+    let src_meta = fs::symlink_metadata(&src_dir).map_err(|_| {
+        CliError::NotFound(format!(
+            "Source Album directory '{}' does not exist on disk",
+            src_dir.display()
+        ))
+    })?;
+    if !src_meta.is_dir() {
+        return Err(CliError::Usage(format!(
+            "Source Album path '{}' is not a directory on disk",
+            src_dir.display()
+        )));
+    }
+
+    let src_parent = src_dir.parent().unwrap_or(root_path);
+    ensure_dir_writable(src_parent, "Source parent")?;
+
+    if fs::symlink_metadata(&dst_dir).is_ok() {
+        return Err(CliError::AlreadyExists(format!(
+            "Destination Album directory '{}' already exists on disk",
+            dst_dir.display()
+        )));
+    }
+
+    let dst_like = album_descendant_like_pattern(after_album);
+    let existing_album: Option<String> = conn
+        .query_row(
+            "SELECT relativePath FROM Albums
+             WHERE albumRoot = ?1 AND (relativePath = ?2 OR relativePath LIKE ?3 ESCAPE '\\')
+             LIMIT 1",
+            params![album_root_id, after_album, dst_like],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(clash) = existing_album {
+        return Err(CliError::AlreadyExists(format!(
+            "Destination Album '{clash}' already exists in Catalog"
+        )));
+    }
+
+    let dst_parent = dst_dir.parent().unwrap_or(root_path);
+    ensure_dir_writable_or_creatable(dst_parent, create_parents, "--create-parents")?;
+    if !dst_parent.exists() && !plan.dirs_to_create.iter().any(|d| d == dst_parent) {
+        plan.dirs_to_create.push(dst_parent.to_path_buf());
+    }
+    plan.renames.push(DiskRenameStep {
+        src: src_dir.clone(),
+        dst: dst_dir.clone(),
+    });
+
+    Ok((src_dir, dst_dir))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mutate_album_move_inner(
+    db_path: &Path,
+    command: String,
+    from_rel: &str,
+    to_rel: &str,
+    root_id: Option<i64>,
+    create_parents: bool,
+    opts: &MutationOptions<'_>,
+    stderr: &mut dyn Write,
+) -> Result<MutationReport, CliError> {
+    validate_album_move_paths(from_rel, to_rel)?;
+
+    commit_and_journal_with_fs(
+        db_path,
+        opts,
+        command,
+        1,
+        None,
+        |conn| {
+            let loc = resolve_album_location(conn, from_rel, root_id)?;
+            if loc.album_rel == to_rel {
+                return Ok((Vec::new(), DiskPlan::default()));
+            }
+
+            let like_pat = album_descendant_like_pattern(&loc.album_rel);
+            let descendant_count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM Albums
+                 WHERE albumRoot = ?1 AND relativePath LIKE ?2 ESCAPE '\\'",
+                params![loc.album_root_id, like_pat],
+                |r| r.get(0),
+            )?;
+
+            let mut disk_plan = DiskPlan::default();
+            let (src_dir, dst_dir) = validate_and_plan_album_move(
+                conn,
+                loc.album_root_id,
+                &loc.root_path,
+                &loc.album_rel,
+                to_rel,
+                create_parents,
+                &mut disk_plan,
+            )?;
+
+            let op = JournalOp::MoveAlbum {
+                album_id: loc.album_id,
+                album_root_id: loc.album_root_id,
+                before_album: loc.album_rel,
+                after_album: to_rel.to_string(),
+                src_path: src_dir.display().to_string(),
+                dst_path: dst_dir.display().to_string(),
+                descendant_count: descendant_count.max(0) as usize,
+            };
+            Ok((vec![op], disk_plan))
+        },
+        apply_fs_journal_ops_in_tx,
+        stderr,
+    )
+}
+
+pub fn mutate_album_move(
+    db_path: &Path,
+    from_raw: &str,
+    to_raw: &str,
+    root_id: Option<i64>,
+    create_parents: bool,
+    opts: &MutationOptions<'_>,
+    stderr: &mut dyn Write,
+) -> Result<MutationReport, CliError> {
+    let from_rel = normalize_album_rel(from_raw)?;
+    let to_rel = normalize_album_rel(to_raw)?;
+    let command = format!("album move {from_rel} --to {to_rel}");
+    mutate_album_move_inner(
+        db_path,
+        command,
+        &from_rel,
+        &to_rel,
+        root_id,
+        create_parents,
+        opts,
+        stderr,
+    )
+}
+
+pub fn mutate_album_rename(
+    db_path: &Path,
+    album_raw: &str,
+    new_name_raw: &str,
+    root_id: Option<i64>,
+    opts: &MutationOptions<'_>,
+    stderr: &mut dyn Write,
+) -> Result<MutationReport, CliError> {
+    let from_rel = normalize_album_rel(album_raw)?;
+    if from_rel == "/" {
+        return Err(CliError::Usage(
+            "Cannot move or rename Collection Root album '/'".to_string(),
+        ));
+    }
+    let new_name = validate_item_filename(new_name_raw)?;
+    let parent = album_parent_rel(&from_rel);
+    let to_rel = if parent == "/" {
+        format!("/{new_name}")
+    } else {
+        format!("{parent}/{new_name}")
+    };
+    let command = format!("album rename {from_rel} {new_name}");
+    mutate_album_move_inner(
+        db_path, command, &from_rel, &to_rel, root_id, false, opts, stderr,
+    )
+}
+
 pub(crate) fn plan_undo_fs_ops(conn: &Connection, ops: &[JournalOp]) -> Result<DiskPlan, CliError> {
     let mut planned = Vec::new();
+    let mut album_plan = DiskPlan::default();
     for op in ops {
         match op {
             JournalOp::MoveItem {
@@ -1107,10 +1431,48 @@ pub(crate) fn plan_undo_fs_ops(conn: &Connection, ops: &[JournalOp]) -> Result<D
                     sidecars: remapped_sidecars,
                 });
             }
+            JournalOp::MoveAlbum {
+                album_id,
+                album_root_id,
+                before_album,
+                after_album,
+                ..
+            } => {
+                let row: Option<(i64, String)> = conn
+                    .query_row(
+                        "SELECT albumRoot, relativePath FROM Albums WHERE id = ?1",
+                        [album_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((cur_root, cur_rel)) = row else {
+                    return Err(CliError::NotFound(format!(
+                        "Cannot undo: Album #{album_id} no longer exists in Catalog"
+                    )));
+                };
+                if cur_root != *album_root_id || cur_rel != *before_album {
+                    return Err(CliError::Usage(format!(
+                        "Cannot undo: Album #{album_id} is currently at '{cur_rel}', expected '{before_album}'; undo later transactions first"
+                    )));
+                }
+                let root_path = resolve_root_path_by_id(conn, *album_root_id)?;
+                validate_and_plan_album_move(
+                    conn,
+                    *album_root_id,
+                    &root_path,
+                    before_album,
+                    after_album,
+                    true,
+                    &mut album_plan,
+                )?;
+            }
             _ => {}
         }
     }
-    validate_and_build_disk_plan(conn, &planned, false)
+    let mut item_plan = validate_and_build_disk_plan(conn, &planned, false)?;
+    item_plan.dirs_to_create.extend(album_plan.dirs_to_create);
+    item_plan.renames.extend(album_plan.renames);
+    Ok(item_plan)
 }
 
 struct PendingDbImageUpdate {
@@ -1248,6 +1610,53 @@ pub(crate) fn apply_fs_journal_ops_in_tx(
                     src_path: src_path.clone(),
                     dst_path: dst_path.clone(),
                     sidecars: sidecars.clone(),
+                });
+            }
+            JournalOp::MoveAlbum {
+                album_id,
+                album_root_id,
+                before_album,
+                after_album,
+                src_path,
+                dst_path,
+                descendant_count,
+            } => {
+                let parent_rel = album_parent_rel(after_album);
+                ensure_album_path_in_tx(tx, *album_root_id, parent_rel)?;
+
+                let like_pat = album_descendant_like_pattern(before_album);
+                let mut stmt = tx.prepare(
+                    "SELECT id, relativePath FROM Albums
+                     WHERE albumRoot = ?1 AND (relativePath = ?2 OR relativePath LIKE ?3 ESCAPE '\\')
+                     ORDER BY LENGTH(relativePath) ASC",
+                )?;
+                let rows: Vec<(i64, String)> = stmt
+                    .query_map(params![album_root_id, before_album, like_pat], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(stmt);
+
+                for (id, rel) in rows {
+                    let new_rel = if rel == *before_album {
+                        after_album.clone()
+                    } else {
+                        format!("{after_album}{}", &rel[before_album.len()..])
+                    };
+                    tx.execute(
+                        "UPDATE Albums SET relativePath = ?1 WHERE id = ?2",
+                        params![new_rel, id],
+                    )?;
+                }
+
+                committed.push(JournalOp::MoveAlbum {
+                    album_id: *album_id,
+                    album_root_id: *album_root_id,
+                    before_album: before_album.clone(),
+                    after_album: after_album.clone(),
+                    src_path: src_path.clone(),
+                    dst_path: dst_path.clone(),
+                    descendant_count: *descendant_count,
                 });
             }
             other => {

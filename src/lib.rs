@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use clap::Parser;
 use serde::Serialize;
 
-use crate::cli::{resolve_target_ids, Cli, Command, MutationFlags, TagCommand};
+use crate::cli::{resolve_target_ids, AlbumCommand, Cli, Command, MutationFlags, TagCommand};
 use crate::error::{exit_code, CliError};
 use crate::output::{write_ndjson_iter, write_ndjson_line, write_output, OutputFormat};
 
@@ -895,6 +895,40 @@ fn dispatch(
                         "Specify either `<ID> <NEW_NAME>` or `--manifest <FILE|->`".to_string(),
                     ));
                 }
+            };
+            render_mutation_report(format, cli.quiet, &report, stdout)
+        }
+        Command::Album { action } => {
+            let db_path = require_db_path(cli)?;
+            let report = match action {
+                AlbumCommand::Move {
+                    album_path,
+                    to,
+                    root,
+                    create_parents,
+                    mutation,
+                } => fs_ops::mutate_album_move(
+                    &db_path,
+                    album_path,
+                    to,
+                    *root,
+                    *create_parents,
+                    &mutation_opts(cli, mutation),
+                    stderr,
+                )?,
+                AlbumCommand::Rename {
+                    album_path,
+                    new_name,
+                    root,
+                    mutation,
+                } => fs_ops::mutate_album_rename(
+                    &db_path,
+                    album_path,
+                    new_name,
+                    *root,
+                    &mutation_opts(cli, mutation),
+                    stderr,
+                )?,
             };
             render_mutation_report(format, cli.quiet, &report, stdout)
         }

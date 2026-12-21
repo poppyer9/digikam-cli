@@ -190,6 +190,16 @@ pub enum JournalOp {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         sidecars: Vec<SidecarMove>,
     },
+    MoveAlbum {
+        album_id: i64,
+        album_root_id: i64,
+        before_album: String,
+        after_album: String,
+        src_path: String,
+        dst_path: String,
+        #[serde(default)]
+        descendant_count: usize,
+    },
 }
 
 impl JournalOp {
@@ -340,6 +350,23 @@ impl JournalOp {
                     })
                     .collect(),
             },
+            Self::MoveAlbum {
+                album_id,
+                album_root_id,
+                before_album,
+                after_album,
+                src_path,
+                dst_path,
+                descendant_count,
+            } => Self::MoveAlbum {
+                album_id: *album_id,
+                album_root_id: *album_root_id,
+                before_album: after_album.clone(),
+                after_album: before_album.clone(),
+                src_path: dst_path.clone(),
+                dst_path: src_path.clone(),
+                descendant_count: *descendant_count,
+            },
         }
     }
 
@@ -411,6 +438,21 @@ impl JournalOp {
                 sidecars,
                 ..
             } => format_item_path_op("rename", *item_id, src_path, dst_path, sidecars),
+            Self::MoveAlbum {
+                album_id,
+                src_path,
+                dst_path,
+                descendant_count,
+                ..
+            } => {
+                if *descendant_count == 0 {
+                    format!("album #{album_id}  move: {src_path} -> {dst_path}")
+                } else {
+                    format!(
+                        "album #{album_id}  move: {src_path} -> {dst_path} (+{descendant_count} sub-album(s))"
+                    )
+                }
+            }
         }
     }
 }
@@ -801,7 +843,7 @@ pub(crate) fn apply_journal_op(conn: &Connection, op: &JournalOp) -> Result<(), 
                 ],
             )?;
         }
-        JournalOp::MoveItem { .. } | JournalOp::RenameItem { .. } => {
+        JournalOp::MoveItem { .. } | JournalOp::RenameItem { .. } | JournalOp::MoveAlbum { .. } => {
             return Err(CliError::Other(
                 "Filesystem JournalOp must be executed via fs_ops transactional batch".to_string(),
             ));
@@ -1007,7 +1049,7 @@ pub fn run_undo(
     let has_fs_ops = inverse_ops.iter().any(|op| {
         matches!(
             op,
-            JournalOp::MoveItem { .. } | JournalOp::RenameItem { .. }
+            JournalOp::MoveItem { .. } | JournalOp::RenameItem { .. } | JournalOp::MoveAlbum { .. }
         )
     });
     let preview_ops = inverse_ops.clone();
