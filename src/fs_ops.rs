@@ -2,6 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
+use std::sync::Mutex;
 
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -146,7 +149,127 @@ fn create_dir_all_tracked(dir: &Path, created_dirs: &mut Vec<PathBuf>) -> Result
     Ok(())
 }
 
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+struct SavedSignalHandlers {
+    depth: usize,
+    sigint: libc::sigaction,
+    sigterm: libc::sigaction,
+}
+
+#[cfg(unix)]
+static SIGNAL_HANDLERS: Mutex<Option<SavedSignalHandlers>> = Mutex::new(None);
+
+#[cfg(unix)]
+extern "C" fn handle_interrupt_signal(_sig: libc::c_int) {
+    // Async-signal-safe: only sets an AtomicBool flag.
+    INTERRUPTED.store(true, Ordering::Relaxed);
+}
+
+#[cfg(unix)]
+pub(crate) struct SignalInterruptGuard {
+    _private: (),
+}
+
+#[cfg(unix)]
+impl SignalInterruptGuard {
+    pub fn install() -> Self {
+        let mut slot = SIGNAL_HANDLERS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(saved) = slot.as_mut() {
+            saved.depth += 1;
+        } else {
+            INTERRUPTED.store(false, Ordering::SeqCst);
+            // SAFETY: `sigaction` structs are valid when zero-initialized and populated
+            // with `sigemptyset` + a valid async-signal-safe `extern "C"` handler.
+            unsafe {
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = handle_interrupt_signal as *const () as libc::sighandler_t;
+                libc::sigemptyset(&mut sa.sa_mask);
+                sa.sa_flags = 0;
+
+                let mut prev_int: libc::sigaction = std::mem::zeroed();
+                let mut prev_term: libc::sigaction = std::mem::zeroed();
+                libc::sigaction(libc::SIGINT, &sa, &mut prev_int);
+                libc::sigaction(libc::SIGTERM, &sa, &mut prev_term);
+                *slot = Some(SavedSignalHandlers {
+                    depth: 1,
+                    sigint: prev_int,
+                    sigterm: prev_term,
+                });
+            }
+        }
+        Self { _private: () }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SignalInterruptGuard {
+    fn drop(&mut self) {
+        let mut slot = SIGNAL_HANDLERS.lock().unwrap_or_else(|e| e.into_inner());
+        let restore = if let Some(saved) = slot.as_mut() {
+            saved.depth -= 1;
+            if saved.depth == 0 {
+                slot.take()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(saved) = restore {
+            // SAFETY: restoring the exact `sigaction` structs saved by `install()`.
+            unsafe {
+                libc::sigaction(libc::SIGINT, &saved.sigint, std::ptr::null_mut());
+                libc::sigaction(libc::SIGTERM, &saved.sigterm, std::ptr::null_mut());
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) struct SignalInterruptGuard {
+    _private: (),
+}
+
+#[cfg(not(unix))]
+impl SignalInterruptGuard {
+    pub fn install() -> Self {
+        Self { _private: () }
+    }
+}
+
+fn abort_if_interrupted_flag(
+    guard: &mut DiskRollbackGuard,
+    interrupted: &AtomicBool,
+) -> Result<(), CliError> {
+    if !interrupted.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let moved = guard.completed_renames.len();
+    let created = guard.created_dirs.len();
+    let rb_note = match guard.rollback() {
+        Ok(()) => String::new(),
+        Err(rb_err) => format!(" (rollback warning: {rb_err})"),
+    };
+    Err(CliError::Other(format!(
+        "Operation interrupted by signal; rolled back {moved} disk move(s) and {created} created dir(s){rb_note}"
+    )))
+}
+
+pub(crate) fn abort_if_interrupted(guard: &mut DiskRollbackGuard) -> Result<(), CliError> {
+    abort_if_interrupted_flag(guard, &INTERRUPTED)
+}
+
 pub(crate) fn execute_disk_plan(plan: &DiskPlan) -> Result<DiskRollbackGuard, CliError> {
+    execute_disk_plan_inner(plan, &INTERRUPTED, |_| {})
+}
+
+fn execute_disk_plan_inner(
+    plan: &DiskPlan,
+    interrupted: &AtomicBool,
+    mut after_rename: impl FnMut(usize),
+) -> Result<DiskRollbackGuard, CliError> {
     let mut guard = DiskRollbackGuard::new();
     if plan.is_empty() {
         guard.disarm();
@@ -154,6 +277,7 @@ pub(crate) fn execute_disk_plan(plan: &DiskPlan) -> Result<DiskRollbackGuard, Cl
     }
 
     for dir in &plan.dirs_to_create {
+        abort_if_interrupted_flag(&mut guard, interrupted)?;
         if let Err(err) = create_dir_all_tracked(dir, &mut guard.created_dirs) {
             let rb_note = match guard.rollback() {
                 Ok(()) => String::new(),
@@ -167,6 +291,7 @@ pub(crate) fn execute_disk_plan(plan: &DiskPlan) -> Result<DiskRollbackGuard, Cl
     }
 
     for step in &plan.renames {
+        abort_if_interrupted_flag(&mut guard, interrupted)?;
         if let Err(err) = fs::rename(&step.src, &step.dst) {
             let rb_note = match guard.rollback() {
                 Ok(()) => String::new(),
@@ -179,6 +304,7 @@ pub(crate) fn execute_disk_plan(plan: &DiskPlan) -> Result<DiskRollbackGuard, Cl
             )));
         }
         guard.completed_renames.push(step.clone());
+        after_rename(guard.completed_renames.len());
     }
 
     Ok(guard)
@@ -2051,5 +2177,119 @@ mod tests {
             msg.contains("42") && msg.contains("99"),
             "missing devs: {msg}"
         );
+    }
+
+    #[test]
+    fn execute_disk_plan_interrupt_mid_batch_rolls_back_renames_and_created_dirs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let src_dir = tmp.path().join("src");
+        let new_dir = tmp.path().join("new_album");
+        fs::create_dir_all(&src_dir).unwrap();
+        let src1 = src_dir.join("one.png");
+        let src2 = src_dir.join("two.png");
+        fs::write(&src1, b"one").unwrap();
+        fs::write(&src2, b"two").unwrap();
+        let dst1 = new_dir.join("one.png");
+        let dst2 = new_dir.join("two.png");
+
+        let plan = DiskPlan {
+            dirs_to_create: vec![new_dir.clone()],
+            renames: vec![
+                DiskRenameStep {
+                    src: src1.clone(),
+                    dst: dst1.clone(),
+                },
+                DiskRenameStep {
+                    src: src2.clone(),
+                    dst: dst2.clone(),
+                },
+            ],
+        };
+        let interrupted = AtomicBool::new(false);
+        let err = execute_disk_plan_inner(&plan, &interrupted, |moved| {
+            if moved == 1 {
+                interrupted.store(true, Ordering::Relaxed);
+            }
+        })
+        .err()
+        .expect("expected interrupted error after first rename");
+
+        let msg = err.to_string();
+        assert!(msg.contains("interrupted by signal"), "got: {msg}");
+        assert!(msg.contains("rolled back 1 disk move(s)"), "got: {msg}");
+        assert!(msg.contains("1 created dir(s)"), "got: {msg}");
+        assert!(src1.is_file(), "one.png must be restored");
+        assert!(src2.is_file(), "two.png must remain untouched");
+        assert!(!dst1.exists());
+        assert!(!dst2.exists());
+        assert!(!new_dir.exists(), "created dir must be removed on rollback");
+    }
+
+    #[test]
+    fn execute_disk_plan_pre_interrupted_creates_zero_dirs_and_moves_zero_files() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let src_dir = tmp.path().join("src");
+        let new_dir = tmp.path().join("never_created");
+        fs::create_dir_all(&src_dir).unwrap();
+        let src = src_dir.join("one.png");
+        fs::write(&src, b"one").unwrap();
+        let plan = DiskPlan {
+            dirs_to_create: vec![new_dir.clone()],
+            renames: vec![DiskRenameStep {
+                src: src.clone(),
+                dst: new_dir.join("one.png"),
+            }],
+        };
+
+        let interrupted = AtomicBool::new(true);
+        let err = execute_disk_plan_inner(&plan, &interrupted, |_| {})
+            .err()
+            .expect("expected immediate interrupt abort");
+        assert!(err.to_string().contains("0 disk move(s)"), "got: {err}");
+        assert!(
+            !new_dir.exists(),
+            "must not create directories after signal"
+        );
+        assert!(src.is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signal_interrupt_guard_installs_and_restores_sigint_and_sigterm_handlers() {
+        let mut before_int: libc::sigaction = unsafe { std::mem::zeroed() };
+        let mut before_term: libc::sigaction = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigaction(libc::SIGINT, std::ptr::null(), &mut before_int);
+            libc::sigaction(libc::SIGTERM, std::ptr::null(), &mut before_term);
+        }
+        let expected = handle_interrupt_signal as *const () as libc::sighandler_t;
+        {
+            let _outer = SignalInterruptGuard::install();
+            {
+                let _inner = SignalInterruptGuard::install();
+                let mut active_int: libc::sigaction = unsafe { std::mem::zeroed() };
+                let mut active_term: libc::sigaction = unsafe { std::mem::zeroed() };
+                unsafe {
+                    libc::sigaction(libc::SIGINT, std::ptr::null(), &mut active_int);
+                    libc::sigaction(libc::SIGTERM, std::ptr::null(), &mut active_term);
+                }
+                assert_eq!(active_int.sa_sigaction, expected);
+                assert_eq!(active_term.sa_sigaction, expected);
+            }
+            // Inner drop must keep handler active until outer guard drops.
+            let mut still_active: libc::sigaction = unsafe { std::mem::zeroed() };
+            unsafe {
+                libc::sigaction(libc::SIGINT, std::ptr::null(), &mut still_active);
+            }
+            assert_eq!(still_active.sa_sigaction, expected);
+        }
+        let mut after_int: libc::sigaction = unsafe { std::mem::zeroed() };
+        let mut after_term: libc::sigaction = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigaction(libc::SIGINT, std::ptr::null(), &mut after_int);
+            libc::sigaction(libc::SIGTERM, std::ptr::null(), &mut after_term);
+        }
+        assert_eq!(after_int.sa_sigaction, before_int.sa_sigaction);
+        assert_eq!(after_term.sa_sigaction, before_term.sa_sigaction);
     }
 }

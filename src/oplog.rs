@@ -978,7 +978,11 @@ where
         None
     };
 
+    // Install scoped SIGINT/SIGTERM handling across disk execution and DB commit so a
+    // mid-batch signal rolls back disk moves cleanly instead of killing the process mid-flight.
+    let _signal_guard = crate::fs_ops::SignalInterruptGuard::install();
     let mut disk_guard = crate::fs_ops::execute_disk_plan(&disk_plan)?;
+    crate::fs_ops::abort_if_interrupted(&mut disk_guard)?;
 
     let tx_result = match apply_in_tx(&tx, &planned_ops) {
         Ok(ops) => tx.commit().map(|()| ops).map_err(CliError::from),
