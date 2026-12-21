@@ -168,9 +168,36 @@ impl<'a> ProgressReporter<'a> {
         let _ = writeln!(self.stderr, "{message}");
     }
 
-    fn elapsed(&self) -> Duration {
-        self.started.elapsed()
+    fn emit_discovery(&mut self, items: usize, albums: usize) {
+        if !self.is_enabled() {
+            return;
+        }
+        let msg = format!("Scanning: discovering... {items} items in {albums} albums");
+        self.emit(&msg, false);
     }
+
+    fn emit_counts(&mut self, counts: ScanProgressCounts, force: bool) {
+        if !self.is_enabled() {
+            return;
+        }
+        let msg = format_progress_line(counts, self.started.elapsed());
+        self.emit(&msg, force);
+    }
+}
+
+impl Drop for ProgressReporter<'_> {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ScanProgressCounts {
+    done: usize,
+    total: usize,
+    added: usize,
+    updated: usize,
+    skipped: usize,
 }
 
 fn format_duration(d: Duration) -> String {
@@ -187,25 +214,41 @@ fn format_duration(d: Duration) -> String {
     }
 }
 
-fn format_progress_line(
-    done: usize,
-    total: usize,
-    added: usize,
-    updated: usize,
-    skipped: usize,
-    elapsed: Duration,
-) -> String {
-    let pct = done.saturating_mul(100).checked_div(total).unwrap_or(100);
+fn format_progress_line(counts: ScanProgressCounts, elapsed: Duration) -> String {
+    let pct = counts
+        .done
+        .saturating_mul(100)
+        .checked_div(counts.total)
+        .unwrap_or(100);
     let secs = elapsed.as_secs_f64();
     let rate = if secs >= 0.05 {
-        done as f64 / secs
+        counts.done as f64 / secs
     } else {
         0.0
     };
     format!(
-        "Scanning: {done}/{total} ({pct}%) | +{added} ~{updated} ={skipped} | {rate:.1}/s | {}",
+        "Scanning: {}/{} ({pct}%) | +{} ~{} ={} | {rate:.1}/s | {}",
+        counts.done,
+        counts.total,
+        counts.added,
+        counts.updated,
+        counts.skipped,
         format_duration(elapsed)
     )
+}
+
+fn check_discovery_interrupted(
+    interrupted: &AtomicBool,
+    progress: &mut ProgressReporter<'_>,
+) -> Result<(), CliError> {
+    if interrupted.load(Ordering::Relaxed) {
+        progress.clear();
+        return Err(CliError::Other(
+            "Scan interrupted by signal during discovery; no Catalog changes committed."
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -389,13 +432,7 @@ fn discover_files(
     progress: &mut ProgressReporter<'_>,
     interrupted: &AtomicBool,
 ) -> Result<(Vec<DiscoveredFile>, BTreeMap<String, String>), CliError> {
-    if interrupted.load(Ordering::Relaxed) {
-        progress.clear();
-        return Err(CliError::Other(
-            "Scan interrupted by signal during discovery; no Catalog changes committed."
-                .to_string(),
-        ));
-    }
+    check_discovery_interrupted(interrupted, progress)?;
 
     let ignores = build_globset(&opts.ignore_globs)?;
     let mut files = Vec::new();
@@ -407,13 +444,7 @@ fn discover_files(
         .filter_entry(|e| !should_skip_entry(e, canon_root, opts.include_hidden, &ignores));
 
     for entry in walker {
-        if interrupted.load(Ordering::Relaxed) {
-            progress.clear();
-            return Err(CliError::Other(
-                "Scan interrupted by signal during discovery; no Catalog changes committed."
-                    .to_string(),
-            ));
-        }
+        check_discovery_interrupted(interrupted, progress)?;
         let entry = entry.map_err(|e| CliError::Other(format!("Walk error: {e}")))?;
         let path = entry.path();
         if entry.file_type().is_dir() {
@@ -422,16 +453,7 @@ fn discover_files(
                 .map_err(|e| CliError::Other(format!("Metadata error: {e}")))?;
             let (mod_str, _) = format_utc_iso(meta.modified()?);
             album_mtimes.insert(relative_album_path(canon_root, path), mod_str);
-            if progress.is_enabled() {
-                progress.emit(
-                    &format!(
-                        "Scanning: discovering... {} items in {} albums",
-                        files.len(),
-                        album_mtimes.len()
-                    ),
-                    false,
-                );
-            }
+            progress.emit_discovery(files.len(), album_mtimes.len());
             continue;
         }
         if !entry.file_type().is_file() {
@@ -476,16 +498,7 @@ fn discover_files(
             mod_epoch_secs,
             fs_creation_date,
         });
-        if progress.is_enabled() {
-            progress.emit(
-                &format!(
-                    "Scanning: discovering... {} items in {} albums",
-                    files.len(),
-                    album_mtimes.len()
-                ),
-                false,
-            );
-        }
+        progress.emit_discovery(files.len(), album_mtimes.len());
     }
 
     Ok((files, album_mtimes))
@@ -772,14 +785,7 @@ fn run_scan_inner(
     let (mut conn, _) = open_for_write(&opts.db_path, opts.force)?;
     let mut progress = ProgressReporter::new(stderr, opts.progress);
     let (discovered, album_mtimes) = discover_files(opts, &canon_root, &mut progress, interrupted)?;
-
-    if interrupted.load(Ordering::Relaxed) {
-        progress.clear();
-        return Err(CliError::Other(
-            "Scan interrupted by signal during discovery; no Catalog changes committed."
-                .to_string(),
-        ));
-    }
+    check_discovery_interrupted(interrupted, &mut progress)?;
 
     let (album_root_id, album_ids, existing_items) = {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -876,10 +882,17 @@ fn run_scan_inner(
     let can_use_fallback = !opts.no_exiftool && fallback.is_some_and(|fb| fb.is_available());
     let total_to_process = to_process.len();
 
-    if progress.is_enabled() {
-        let msg =
-            format_progress_line(0, total_to_process, 0, 0, items_skipped, progress.elapsed());
-        progress.emit(&msg, true);
+    if total_to_process > 0 {
+        progress.emit_counts(
+            ScanProgressCounts {
+                done: 0,
+                total: total_to_process,
+                added: 0,
+                updated: 0,
+                skipped: items_skipped,
+            },
+            true,
+        );
     }
 
     let mut items_added = 0usize;
@@ -899,10 +912,14 @@ fn run_scan_inner(
         }
 
         let in_chunk_done = AtomicUsize::new(0);
+        let in_chunk_added = AtomicUsize::new(0);
+        let in_chunk_updated = AtomicUsize::new(0);
         let computed: Vec<Result<Option<ComputedItem>, CliError>> = std::thread::scope(|scope| {
             let (tx_done, rx_done) = mpsc::channel();
             let exiftool_used_ref = &exiftool_used;
             let in_chunk_done_ref = &in_chunk_done;
+            let in_chunk_added_ref = &in_chunk_added;
+            let in_chunk_updated_ref = &in_chunk_updated;
             let handle = scope.spawn(move || {
                 let res = run_with_pool(opts.jobs, || {
                     chunk
@@ -933,10 +950,11 @@ fn run_scan_inner(
                             } else {
                                 let (mut native, parsed_native) =
                                     extract_native(&file.abs_path, is_video);
-                                if !parsed_native
-                                    && can_use_fallback
-                                    && !interrupted.load(Ordering::Relaxed)
-                                {
+                                if !parsed_native && can_use_fallback {
+                                    // Never commit incomplete metadata if interrupted before fallback runs.
+                                    if interrupted.load(Ordering::Relaxed) {
+                                        return Ok(None);
+                                    }
                                     if let Some(fb) = fallback {
                                         exiftool_used_ref.store(true, Ordering::Relaxed);
                                         match fb.extract(&file.abs_path) {
@@ -962,6 +980,11 @@ fn run_scan_inner(
                                 meta.format = detect_media_format(&file.abs_path, is_video);
                             }
                             in_chunk_done_ref.fetch_add(1, Ordering::Relaxed);
+                            if existing_id.is_some() {
+                                in_chunk_updated_ref.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                in_chunk_added_ref.fetch_add(1, Ordering::Relaxed);
+                            }
                             Ok(Some(ComputedItem {
                                 file,
                                 album_id,
@@ -988,17 +1011,18 @@ fn run_scan_inner(
                                     false,
                                 );
                             } else {
-                                let done =
-                                    committed_processed + in_chunk_done.load(Ordering::Relaxed);
-                                let msg = format_progress_line(
-                                    done,
-                                    total_to_process,
-                                    items_added,
-                                    items_updated,
-                                    items_skipped,
-                                    progress.elapsed(),
+                                progress.emit_counts(
+                                    ScanProgressCounts {
+                                        done: committed_processed
+                                            + in_chunk_done.load(Ordering::Relaxed),
+                                        total: total_to_process,
+                                        added: items_added + in_chunk_added.load(Ordering::Relaxed),
+                                        updated: items_updated
+                                            + in_chunk_updated.load(Ordering::Relaxed),
+                                        skipped: items_skipped,
+                                    },
+                                    false,
                                 );
-                                progress.emit(&msg, false);
                             }
                         }
                     }
@@ -1088,33 +1112,31 @@ fn run_scan_inner(
             committed_processed += ready.len();
             on_chunk_committed(committed_processed);
 
-            if progress.is_enabled() {
-                let msg = format_progress_line(
-                    committed_processed,
-                    total_to_process,
-                    items_added,
-                    items_updated,
-                    items_skipped,
-                    progress.elapsed(),
-                );
-                progress.emit(&msg, false);
-            }
+            progress.emit_counts(
+                ScanProgressCounts {
+                    done: committed_processed,
+                    total: total_to_process,
+                    added: items_added,
+                    updated: items_updated,
+                    skipped: items_skipped,
+                },
+                false,
+            );
         }
     }
 
     if interrupted.load(Ordering::Relaxed) {
-        if progress.is_enabled() {
-            let msg = format_progress_line(
-                committed_processed,
-                total_to_process,
-                items_added,
-                items_updated,
-                items_skipped,
-                progress.elapsed(),
-            );
-            progress.emit(&msg, true);
-            progress.clear();
-        }
+        progress.emit_counts(
+            ScanProgressCounts {
+                done: committed_processed,
+                total: total_to_process,
+                added: items_added,
+                updated: items_updated,
+                skipped: items_skipped,
+            },
+            true,
+        );
+        progress.clear();
         let saved = items_added + items_updated;
         let remaining = total_to_process.saturating_sub(committed_processed);
         return Err(CliError::Other(format!(
@@ -1158,18 +1180,17 @@ fn run_scan_inner(
         tx.commit()?;
     }
 
-    if progress.is_enabled() {
-        let msg = format_progress_line(
-            total_to_process,
-            total_to_process,
-            items_added,
-            items_updated,
-            items_skipped,
-            progress.elapsed(),
-        );
-        progress.emit(&msg, true);
-        progress.clear();
-    }
+    progress.emit_counts(
+        ScanProgressCounts {
+            done: total_to_process,
+            total: total_to_process,
+            added: items_added,
+            updated: items_updated,
+            skipped: items_skipped,
+        },
+        true,
+    );
+    progress.clear();
 
     Ok(ScanReport {
         db_path: opts.db_path.display().to_string(),
@@ -1401,5 +1422,32 @@ mod tests {
             })
             .unwrap();
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn scan_progress_noop_emits_single_line_and_tty_reporter_clears_on_drop() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("digikam4.db");
+        init_catalog(&db, false).unwrap();
+        let root = tmp.path().join("empty");
+        fs::create_dir_all(&root).unwrap();
+
+        let mut stderr = Vec::new();
+        let report = run_scan(&test_opts(db, root), &mut stderr).unwrap();
+        assert_eq!(report.items_added, 0);
+        let text = String::from_utf8(stderr).unwrap();
+        let lines: Vec<&str> = text.lines().filter(|l| l.contains("0/0 (100%)")).collect();
+        assert_eq!(lines.len(), 1, "expected single 0/0 line, got: {text:?}");
+
+        let mut tty_buf = Vec::new();
+        {
+            let mut reporter = ProgressReporter::new(&mut tty_buf, ProgressStyle::Tty);
+            reporter.emit("Scanning: 1/2 (50%)", true);
+        }
+        let tty_text = String::from_utf8(tty_buf).unwrap();
+        assert!(
+            tty_text.ends_with("\r\x1b[2K"),
+            "ProgressReporter Drop must clear active TTY line, got: {tty_text:?}"
+        );
     }
 }

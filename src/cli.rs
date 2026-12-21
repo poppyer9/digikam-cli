@@ -397,7 +397,7 @@ pub enum Command {
         #[arg(long, value_name = "N")]
         jobs: Option<usize>,
 
-        /// Progress reporting on stderr (auto = TTY only, always = newline updates, never = off)
+        /// Progress reporting on stderr (auto = TTY unless --quiet, always = force on, never = off)
         #[arg(long, value_enum, default_value_t = CliProgressMode::Auto)]
         progress: CliProgressMode,
     },
