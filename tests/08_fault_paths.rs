@@ -568,6 +568,19 @@ fn non_executable_0666_album_is_rejected_in_preflight_including_dry_run() {
         ],
         &[],
     );
+    let move_create_child = run_bin(
+        &[
+            "--db",
+            db_str,
+            "--json",
+            "move",
+            "--to",
+            "/album_b/child",
+            "--create-album",
+            &id_str,
+        ],
+        &[],
+    );
     let album_move = run_bin(
         &[
             "--db",
@@ -586,6 +599,7 @@ fn non_executable_0666_album_is_rejected_in_preflight_including_dry_run() {
     for (label, out) in [
         ("move --dry-run", dry_move),
         ("move", real_move),
+        ("move --create-album", move_create_child),
         ("album move", album_move),
     ] {
         assert!(

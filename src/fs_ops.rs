@@ -488,7 +488,6 @@ fn validate_and_build_disk_plan(
     create_album: bool,
 ) -> Result<DiskPlan, CliError> {
     let mut dirs_to_create = Vec::new();
-    let mut seen_dirs_to_create = HashSet::new();
     let mut checked_src_dirs: HashSet<PathBuf> = HashSet::new();
     let mut checked_dst_dirs: HashMap<PathBuf, PathBuf> = HashMap::new();
     #[cfg(unix)]
@@ -524,7 +523,7 @@ fn validate_and_build_disk_plan(
             None => {
                 let anchor =
                     ensure_dir_writable_or_creatable(dst_dir, create_album, "--create-album")?;
-                if !dst_dir.exists() && seen_dirs_to_create.insert(dst_dir.to_path_buf()) {
+                if !dst_dir.exists() {
                     dirs_to_create.push(dst_dir.to_path_buf());
                 }
                 checked_dst_dirs.insert(dst_dir.to_path_buf(), anchor.clone());
@@ -1309,8 +1308,9 @@ fn validate_and_plan_album_move(
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        let src_dev = fs::metadata(src_parent)?.dev();
         let dst_dev = fs::metadata(&dst_anchor)?.dev();
-        ensure_same_device_ids(&src_dir, src_meta.dev(), &dst_anchor, dst_dev)?;
+        ensure_same_device_ids(src_parent, src_dev, &dst_anchor, dst_dev)?;
     }
     if !dst_parent.exists() && !plan.dirs_to_create.iter().any(|d| d == dst_parent) {
         plan.dirs_to_create.push(dst_parent.to_path_buf());
