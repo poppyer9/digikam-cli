@@ -174,6 +174,7 @@ impl LibraryModel {
             include_hidden: false,
             jobs: Some(1),
             force: false,
+            progress: digikam_cli::scanner::ProgressStyle::None,
         };
         let scan_report = run_scan(&scan_opts, &mut sink).unwrap();
         assert_eq!(scan_report.items_added, raw_items.len());
@@ -1051,6 +1052,7 @@ proptest! {
                 include_hidden: false,
                 jobs: Some(1),
                 force: false,
+                progress: digikam_cli::scanner::ProgressStyle::None,
             },
             &mut sink,
         )

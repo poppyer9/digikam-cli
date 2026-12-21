@@ -147,6 +147,13 @@ pub enum CliMediaFilter {
     All,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliProgressMode {
+    Auto,
+    Always,
+    Never,
+}
+
 impl From<CliMediaFilter> for crate::scanner::MediaFilter {
     fn from(value: CliMediaFilter) -> Self {
         match value {
@@ -389,6 +396,10 @@ pub enum Command {
         /// Worker thread concurrency for hashing and metadata parsing
         #[arg(long, value_name = "N")]
         jobs: Option<usize>,
+
+        /// Progress reporting on stderr (auto = TTY only, always = newline updates, never = off)
+        #[arg(long, value_enum, default_value_t = CliProgressMode::Auto)]
+        progress: CliProgressMode,
     },
     /// List Collection Roots and Albums with visible item counts
     Albums,

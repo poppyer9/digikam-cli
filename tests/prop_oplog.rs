@@ -290,6 +290,7 @@ fn setup_library() -> TestLibrary {
             include_hidden: false,
             jobs: Some(1),
             force: false,
+            progress: digikam_cli::scanner::ProgressStyle::None,
         },
         &mut sink,
     )

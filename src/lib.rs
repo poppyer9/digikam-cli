@@ -19,7 +19,9 @@ use std::path::PathBuf;
 use clap::Parser;
 use serde::Serialize;
 
-use crate::cli::{resolve_target_ids, AlbumCommand, Cli, Command, MutationFlags, TagCommand};
+use crate::cli::{
+    resolve_target_ids, AlbumCommand, Cli, CliProgressMode, Command, MutationFlags, TagCommand,
+};
 use crate::error::{exit_code, CliError};
 use crate::output::{write_ndjson_iter, write_ndjson_line, write_output, OutputFormat};
 
@@ -79,7 +81,24 @@ fn format_tags(tags: &[String]) -> String {
     }
 }
 
-pub fn run<I, T, R, W1, W2>(args: I, mut stdin: R, mut stdout: W1, mut stderr: W2) -> i32
+pub fn run<I, T, R, W1, W2>(args: I, stdin: R, stdout: W1, stderr: W2) -> i32
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+    R: Read,
+    W1: Write,
+    W2: Write,
+{
+    run_with_tty(args, stdin, stdout, stderr, false)
+}
+
+pub fn run_with_tty<I, T, R, W1, W2>(
+    args: I,
+    mut stdin: R,
+    mut stdout: W1,
+    mut stderr: W2,
+    stderr_is_tty: bool,
+) -> i32
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
@@ -113,7 +132,14 @@ where
         Ok(fmt) => fmt,
         Err(err) => return emit_cli_error(&err, wants_json, &mut stderr),
     };
-    let result = dispatch(&cli, format, &mut stdin, &mut stdout, &mut stderr);
+    let result = dispatch(
+        &cli,
+        format,
+        stderr_is_tty,
+        &mut stdin,
+        &mut stdout,
+        &mut stderr,
+    );
 
     match result {
         Ok(()) => exit_code::OK,
@@ -192,6 +218,7 @@ fn render_mutation_report(
 fn dispatch(
     cli: &Cli,
     format: OutputFormat,
+    stderr_is_tty: bool,
     stdin: &mut dyn Read,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
@@ -316,8 +343,26 @@ fn dispatch(
             ignore,
             include_hidden,
             jobs,
+            progress,
         } => {
             let db_path = require_db_path(cli)?;
+            let progress_style = match progress {
+                CliProgressMode::Never => scanner::ProgressStyle::None,
+                CliProgressMode::Auto => {
+                    if !cli.quiet && stderr_is_tty {
+                        scanner::ProgressStyle::Tty
+                    } else {
+                        scanner::ProgressStyle::None
+                    }
+                }
+                CliProgressMode::Always => {
+                    if stderr_is_tty {
+                        scanner::ProgressStyle::Tty
+                    } else {
+                        scanner::ProgressStyle::Plain
+                    }
+                }
+            };
             let opts = scanner::ScanOptions {
                 db_path,
                 root_path: root_path.clone(),
@@ -330,6 +375,7 @@ fn dispatch(
                 include_hidden: *include_hidden,
                 jobs: *jobs,
                 force: cli.force,
+                progress: progress_style,
             };
             let report = scanner::run_scan(&opts, stderr)?;
             write_output(format, cli.quiet, &report, stdout, |out| {

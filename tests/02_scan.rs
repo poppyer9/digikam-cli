@@ -752,6 +752,7 @@ fn metadata_fallback_seam_respects_default_no_exiftool_exiftool_only_and_errors(
         include_hidden: false,
         jobs: Some(1),
         force: false,
+        progress: digikam_cli::scanner::ProgressStyle::None,
     };
 
     // 1. --no-exiftool skips fallback
@@ -1395,4 +1396,232 @@ fn live_exiftool_integration_when_installed() {
     assert_eq!(code, 0, "stderr={stderr}");
     let report: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(report["exiftool_used"], true);
+}
+
+#[test]
+fn scan_progress_writes_to_stderr_respecting_mode_tty_and_quiet() {
+    let tmp = TempDir::new().unwrap();
+    let db = init_db(&tmp);
+    let root = tmp.path().join("progress_corpus");
+    for i in 0..5 {
+        write_file(&root.join(format!("img_{i}.png")), &minimal_png());
+    }
+
+    // 1. Default (--progress auto) on non-TTY emits no progress to stderr.
+    let (code, stdout, stderr) = run_cli(&[
+        "--db",
+        db.to_str().unwrap(),
+        "--json",
+        "scan",
+        root.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert!(
+        stderr.is_empty(),
+        "non-TTY auto mode should keep stderr clean, got: {stderr:?}"
+    );
+    let r1: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(r1["items_added"], 5);
+
+    // 2. --progress always on non-TTY writes progress lines to stderr while keeping JSON stdout pure.
+    let (code, stdout, stderr) = run_cli(&[
+        "--db",
+        db.to_str().unwrap(),
+        "--json",
+        "scan",
+        root.to_str().unwrap(),
+        "--full-rescan",
+        "--progress",
+        "always",
+    ]);
+    assert_eq!(code, 0, "stderr={stderr}");
+    let r2: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(r2["items_updated"], 5);
+    assert!(
+        stderr.contains("Scanning:") && stderr.contains("5/5"),
+        "expected progress summary in stderr, got: {stderr:?}"
+    );
+    assert!(
+        !stderr.contains('\r'),
+        "non-TTY --progress always should use newline updates, not CR: {stderr:?}"
+    );
+
+    // 3. TTY auto mode writes CR-based progress to stderr and clears the line.
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
+    let code = digikam_cli::run_with_tty(
+        [
+            "digikam-cli",
+            "--db",
+            db.to_str().unwrap(),
+            "--json",
+            "scan",
+            root.to_str().unwrap(),
+            "--full-rescan",
+        ],
+        Cursor::new(Vec::<u8>::new()),
+        &mut stdout_buf,
+        &mut stderr_buf,
+        true,
+    );
+    let stdout = String::from_utf8(stdout_buf).unwrap();
+    let stderr = String::from_utf8(stderr_buf).unwrap();
+    assert_eq!(code, 0, "stderr={stderr}");
+    let r3: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(r3["items_updated"], 5);
+    assert!(
+        stderr.contains('\r') && stderr.contains("Scanning:"),
+        "expected TTY CR progress in stderr, got: {stderr:?}"
+    );
+
+    // 4. --progress never and --quiet suppress progress even on TTY.
+    for extra in [&["--progress", "never"][..], &["--quiet"][..]] {
+        let mut args = vec![
+            "digikam-cli",
+            "--db",
+            db.to_str().unwrap(),
+            "scan",
+            root.to_str().unwrap(),
+            "--full-rescan",
+        ];
+        args.extend_from_slice(extra);
+        let mut stdout_buf = Vec::new();
+        let mut stderr_buf = Vec::new();
+        let code = digikam_cli::run_with_tty(
+            args,
+            Cursor::new(Vec::<u8>::new()),
+            &mut stdout_buf,
+            &mut stderr_buf,
+            true,
+        );
+        let stderr = String::from_utf8(stderr_buf).unwrap();
+        assert_eq!(code, 0, "stderr={stderr}");
+        assert!(
+            stderr.is_empty(),
+            "expected empty stderr for {extra:?} on TTY, got: {stderr:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn scan_sigint_stops_safely_saves_completed_chunk_and_resumes_on_rerun() {
+    let tmp = TempDir::new().unwrap();
+    let db = init_db(&tmp);
+    let root = tmp.path().join("sigint_corpus");
+    let png = minimal_png();
+    for i in 0..260 {
+        let mut bytes = png.clone();
+        bytes.extend_from_slice(format!("item-{i:03}").as_bytes());
+        write_file(&root.join(format!("img_{i:03}.png")), &bytes);
+    }
+
+    let stub_dir = tmp.path().join("bin");
+    let counter_file = tmp.path().join("count.txt");
+    let marker_file = tmp.path().join("ready.marker");
+    let execute_body = format!(
+        r#"            n=0
+            if [ -f "{counter}" ]; then
+                n=$(cat "{counter}")
+            fi
+            n=$((n + 1))
+            printf '%s' "$n" > "{counter}"
+            if [ "$n" -eq 252 ]; then
+                printf 'ready' > "{marker}"
+                sleep 3
+            fi
+            printf '[{{}}]\n'
+            echo "{{ready$id}}""#,
+        counter = counter_file.display(),
+        marker = marker_file.display(),
+    );
+    let path_env = install_stay_open_exiftool_stub(&stub_dir, None, &execute_body);
+
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_digikam-cli"))
+        .args([
+            "--db",
+            db.to_str().unwrap(),
+            "scan",
+            root.to_str().unwrap(),
+            "--exiftool-only",
+            "--jobs",
+            "1",
+            "--progress",
+            "always",
+        ])
+        .env("PATH", &path_env)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn digikam-cli scan");
+
+    // Wait for chunk 1 (250 items) to commit and item 252 to reach the stub pause.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !marker_file.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for scan to reach chunk 2"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    // Send real SIGINT (Ctrl-C) to the scan process.
+    let pid = child.id() as libc::pid_t;
+    unsafe {
+        assert_eq!(libc::kill(pid, libc::SIGINT), 0, "failed to send SIGINT");
+    }
+
+    let out = child.wait_with_output().expect("wait for scan child");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "interrupted scan should exit non-zero, stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("Scanning:")
+            && stderr.contains("interrupted by signal")
+            && stderr.contains("resume"),
+        "expected progress + safe interrupt/resume message in stderr, got: {stderr}"
+    );
+
+    let conn = Connection::open(&db).unwrap();
+    let saved_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM Images WHERE status = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(
+        (250..260).contains(&saved_count),
+        "expected at least first chunk (250) saved and fewer than 260, got {saved_count}"
+    );
+
+    // Catalog must remain healthy after Ctrl-C.
+    let (doc_code, doc_out, doc_err) = run_cli(&["--db", db.to_str().unwrap(), "--json", "doctor"]);
+    assert_eq!(doc_code, 0, "doctor failed: {doc_out} {doc_err}");
+    let doc_json: Value = serde_json::from_str(&doc_out).unwrap();
+    assert_eq!(doc_json["healthy"], true);
+
+    // Resume by re-running scan normally: already-saved items are skipped, rest are added.
+    let (code, stdout, stderr) = run_cli(&[
+        "--db",
+        db.to_str().unwrap(),
+        "--json",
+        "scan",
+        root.to_str().unwrap(),
+        "--no-exiftool",
+    ]);
+    assert_eq!(
+        code, 0,
+        "resume scan failed: stdout={stdout} stderr={stderr}"
+    );
+    let resumed: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(resumed["items_skipped"].as_i64().unwrap(), saved_count);
+    assert_eq!(resumed["items_added"].as_i64().unwrap(), 260 - saved_count);
+
+    let final_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM Images WHERE status = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(final_count, 260);
 }

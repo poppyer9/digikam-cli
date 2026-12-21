@@ -282,6 +282,10 @@ pub(crate) fn is_interrupted() -> bool {
     INTERRUPTED.load(Ordering::Relaxed)
 }
 
+pub(crate) fn interrupt_flag() -> &'static AtomicBool {
+    &INTERRUPTED
+}
+
 pub(crate) fn abort_if_interrupted(guard: &mut DiskRollbackGuard) -> Result<(), CliError> {
     abort_if_interrupted_flag(guard, &INTERRUPTED)
 }
