@@ -84,10 +84,6 @@ impl DiskRollbackGuard {
     }
 
     pub fn rollback(&mut self) -> Result<(), String> {
-        self.rollback_inner()
-    }
-
-    fn rollback_inner(&mut self) -> Result<(), String> {
         if !self.armed {
             return Ok(());
         }
@@ -103,7 +99,16 @@ impl DiskRollbackGuard {
             }
         }
         for dir in self.created_dirs.drain(..).rev() {
-            let _ = fs::remove_dir(&dir);
+            if let Err(err) = fs::remove_dir(&dir) {
+                let expected_non_empty =
+                    err.kind() == std::io::ErrorKind::DirectoryNotEmpty && !errors.is_empty();
+                if err.kind() != std::io::ErrorKind::NotFound && !expected_non_empty {
+                    errors.push(format!(
+                        "failed to remove created dir '{}': {err}",
+                        dir.display()
+                    ));
+                }
+            }
         }
         if errors.is_empty() {
             Ok(())
@@ -116,7 +121,7 @@ impl DiskRollbackGuard {
 impl Drop for DiskRollbackGuard {
     fn drop(&mut self) {
         if self.armed {
-            let _ = self.rollback_inner();
+            let _ = self.rollback();
         }
     }
 }
@@ -150,7 +155,7 @@ pub(crate) fn execute_disk_plan(plan: &DiskPlan) -> Result<DiskRollbackGuard, Cl
 
     for dir in &plan.dirs_to_create {
         if let Err(err) = create_dir_all_tracked(dir, &mut guard.created_dirs) {
-            let rb_note = match guard.rollback_inner() {
+            let rb_note = match guard.rollback() {
                 Ok(()) => String::new(),
                 Err(rb_err) => format!(" (rollback warning: {rb_err})"),
             };
@@ -163,7 +168,7 @@ pub(crate) fn execute_disk_plan(plan: &DiskPlan) -> Result<DiskRollbackGuard, Cl
 
     for step in &plan.renames {
         if let Err(err) = fs::rename(&step.src, &step.dst) {
-            let rb_note = match guard.rollback_inner() {
+            let rb_note = match guard.rollback() {
                 Ok(()) => String::new(),
                 Err(rb_err) => format!(" (rollback warning: {rb_err})"),
             };

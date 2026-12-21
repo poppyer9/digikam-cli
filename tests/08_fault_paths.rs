@@ -409,6 +409,7 @@ fn readonly_db_file_and_readonly_db_dir_abort_cleanly_without_corruption() {
         ],
         &[],
     );
+    let ro_undo = run_bin(&["--db", db_str, "--json", "undo", "--last"], &[]);
     let ro_dry_run = run_bin(
         &[
             "--db",
@@ -440,6 +441,7 @@ fn readonly_db_file_and_readonly_db_dir_abort_cleanly_without_corruption() {
         ("rename", ro_rename),
         ("album move", ro_album_move),
         ("album rename", ro_album_rename),
+        ("undo", ro_undo),
         ("move into ro album", ro_move_ro_album),
     ] {
         assert!(!out.status.success(), "{label} must fail on read-only DB");

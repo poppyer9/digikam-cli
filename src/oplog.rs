@@ -925,23 +925,25 @@ where
 {
     let (mut conn, _) = open_for_write(db_path, opts.force)?;
     let oplog_path = resolve_oplog_path(db_path, opts.custom_oplog);
+    let uncommitted_report =
+        |dry_run, backup_path, created_albums, ops: Vec<JournalOp>| MutationReport {
+            db_path: db_path.display().to_string(),
+            oplog_path: oplog_path.display().to_string(),
+            command: command.clone(),
+            dry_run,
+            committed: false,
+            tx_id: None,
+            backup_path,
+            target_items,
+            changed_count: ops.len(),
+            created_albums,
+            ops,
+        };
 
     if opts.dry_run {
         let (planned_ops, disk_plan) = plan_ops(&conn)?;
         let created_albums = collect_created_albums(&planned_ops, &disk_plan);
-        return Ok(MutationReport {
-            db_path: db_path.display().to_string(),
-            oplog_path: oplog_path.display().to_string(),
-            command,
-            dry_run: true,
-            committed: false,
-            tx_id: None,
-            backup_path: None,
-            target_items,
-            changed_count: planned_ops.len(),
-            created_albums,
-            ops: planned_ops,
-        });
+        return Ok(uncommitted_report(true, None, created_albums, planned_ops));
     }
 
     // Reject read-only Catalogs explicitly: in WAL mode, SQLite lets `BEGIN IMMEDIATE`
@@ -960,20 +962,11 @@ where
     let created_albums = collect_created_albums(&planned_ops, &disk_plan);
 
     if planned_ops.is_empty() {
-        return Ok(MutationReport {
-            db_path: db_path.display().to_string(),
-            oplog_path: oplog_path.display().to_string(),
-            command,
-            dry_run: false,
-            committed: false,
-            tx_id: None,
-            backup_path: None,
-            target_items,
-            changed_count: 0,
-            created_albums,
-            ops: planned_ops,
-        });
+        return Ok(uncommitted_report(false, None, created_albums, planned_ops));
     }
+
+    // Open/verify journal file handle before creating a backup, touching disk, or committing SQLite.
+    let mut oplog_file = open_oplog(&oplog_path)?;
 
     let backup_path = if opts.backup {
         Some(
@@ -984,9 +977,6 @@ where
     } else {
         None
     };
-
-    // Open/verify journal file handle before touching disk or committing SQLite.
-    let mut oplog_file = open_oplog(&oplog_path)?;
 
     let mut disk_guard = crate::fs_ops::execute_disk_plan(&disk_plan)?;
 
@@ -1011,19 +1001,12 @@ where
     disk_guard.disarm();
 
     if committed_ops.is_empty() {
-        return Ok(MutationReport {
-            db_path: db_path.display().to_string(),
-            oplog_path: oplog_path.display().to_string(),
-            command,
-            dry_run: false,
-            committed: false,
-            tx_id: None,
+        return Ok(uncommitted_report(
+            false,
             backup_path,
-            target_items,
-            changed_count: 0,
-            created_albums: Vec::new(),
-            ops: committed_ops,
-        });
+            Vec::new(),
+            committed_ops,
+        ));
     }
 
     let tx_id = generate_tx_id();
@@ -1278,6 +1261,27 @@ mod tests {
         (tmp, db, src_file, dst_dir, item_id)
     }
 
+    fn single_file_plan(
+        item_id: i64,
+        src_file: &Path,
+        dst_dir: &Path,
+        rating: i64,
+    ) -> (Vec<JournalOp>, crate::fs_ops::DiskPlan) {
+        let op = JournalOp::SetRating {
+            item_id,
+            before: None,
+            after: Some(rating),
+        };
+        let plan = crate::fs_ops::DiskPlan {
+            dirs_to_create: vec![dst_dir.to_path_buf()],
+            renames: vec![crate::fs_ops::DiskRenameStep {
+                src: src_file.to_path_buf(),
+                dst: dst_dir.join("shot.png"),
+            }],
+        };
+        (vec![op], plan)
+    }
+
     #[test]
     fn post_disk_apply_failure_rolls_back_disk_and_preserves_db_and_oplog() {
         let (_tmp, db, src_file, dst_dir, item_id) = setup_item_catalog();
@@ -1286,38 +1290,22 @@ mod tests {
         let mut sink = std::io::sink();
         let opts = MutationOptions::default();
 
-        let sample_op = JournalOp::SetRating {
-            item_id,
-            before: None,
-            after: Some(5),
-        };
         let err = commit_and_journal_with_fs_inner(
             &db,
             &opts,
             "test post-disk failure".to_string(),
             1,
             None,
-            |_conn| {
-                Ok((
-                    vec![sample_op],
-                    crate::fs_ops::DiskPlan {
-                        dirs_to_create: vec![dst_dir.clone()],
-                        renames: vec![crate::fs_ops::DiskRenameStep {
-                            src: src_file.clone(),
-                            dst: dst_file.clone(),
-                        }],
-                    },
-                ))
-            },
+            |_conn| Ok(single_file_plan(item_id, &src_file, &dst_dir, 5)),
             |tx, _ops| {
-                // Confirm disk move already happened before DB phase failed.
+                // Confirm disk move already happened before Catalog phase failed.
                 assert!(dst_file.is_file());
                 tx.execute(
                     "UPDATE ImageInformation SET rating = 5 WHERE imageid = ?1",
                     [item_id],
                 )?;
                 Err(CliError::Other(
-                    "simulated post-disk DB failure".to_string(),
+                    "simulated post-disk Catalog failure".to_string(),
                 ))
             },
             open_oplog_append,
@@ -1326,8 +1314,8 @@ mod tests {
         .unwrap_err();
 
         assert!(
-            matches!(err, CliError::Other(ref m) if m == "simulated post-disk DB failure"),
-            "original DB error must be preserved cleanly when rollback succeeds: {err:?}"
+            matches!(err, CliError::Other(ref m) if m == "simulated post-disk Catalog failure"),
+            "original Catalog error must be preserved cleanly when rollback succeeds: {err:?}"
         );
         assert!(src_file.is_file(), "source file must be restored on disk");
         assert!(!dst_file.exists());
@@ -1352,37 +1340,20 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let (_tmp, db, src_file, dst_dir, item_id) = setup_item_catalog();
-        let dst_file = dst_dir.join("shot.png");
         let mut sink = std::io::sink();
         let opts = MutationOptions::default();
 
-        let sample_op = JournalOp::SetRating {
-            item_id,
-            before: None,
-            after: Some(5),
-        };
         let err = commit_and_journal_with_fs_inner(
             &db,
             &opts,
             "test rollback warning".to_string(),
             1,
             None,
-            |_conn| {
-                Ok((
-                    vec![sample_op],
-                    crate::fs_ops::DiskPlan {
-                        dirs_to_create: vec![dst_dir.clone()],
-                        renames: vec![crate::fs_ops::DiskRenameStep {
-                            src: src_file.clone(),
-                            dst: dst_file.clone(),
-                        }],
-                    },
-                ))
-            },
+            |_conn| Ok(single_file_plan(item_id, &src_file, &dst_dir, 5)),
             |_tx, _ops| {
                 // Make dst_dir read-only so rollback rename(dst -> src) fails with EACCES.
                 fs::set_permissions(&dst_dir, PermissionsExt::from_mode(0o555)).unwrap();
-                Err(CliError::Other("DB commit aborted".to_string()))
+                Err(CliError::Other("Catalog commit aborted".to_string()))
             },
             open_oplog_append,
             &mut sink,
@@ -1394,8 +1365,8 @@ mod tests {
 
         let msg = err.to_string();
         assert!(
-            msg.contains("DB commit aborted"),
-            "missing original DB error: {msg}"
+            msg.contains("Catalog commit aborted"),
+            "missing original Catalog error: {msg}"
         );
         assert!(
             msg.contains("rollback warning:"),
@@ -1416,29 +1387,13 @@ mod tests {
         let mut sink = std::io::sink();
         let opts = MutationOptions::default();
 
-        let sample_op = JournalOp::SetRating {
-            item_id,
-            before: None,
-            after: Some(4),
-        };
         let err = commit_and_journal_with_fs_inner(
             &db,
             &opts,
             "test post-commit oplog failure".to_string(),
             1,
             None,
-            |_conn| {
-                Ok((
-                    vec![sample_op],
-                    crate::fs_ops::DiskPlan {
-                        dirs_to_create: vec![dst_dir.clone()],
-                        renames: vec![crate::fs_ops::DiskRenameStep {
-                            src: src_file.clone(),
-                            dst: dst_file.clone(),
-                        }],
-                    },
-                ))
-            },
+            |_conn| Ok(single_file_plan(item_id, &src_file, &dst_dir, 4)),
             |tx, ops| {
                 tx.execute(
                     "INSERT INTO ImageInformation (imageid, rating) VALUES (?1, 4)
