@@ -616,6 +616,13 @@ fn non_executable_0666_album_is_rejected_in_preflight_including_dry_run() {
 }
 
 #[cfg(unix)]
+fn assert_err_code(out: &Output, expected: &str, label: &str) {
+    assert!(!out.status.success(), "{label} must fail");
+    let err_json: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(err_json["code"], expected, "{label} stderr={err_json}");
+}
+
+#[cfg(unix)]
 #[test]
 fn manifest_move_create_album_aborts_cleanly_when_second_destination_ancestor_unwritable() {
     let (tmp, db, root, id1) = setup_scanned_catalog();
@@ -639,12 +646,13 @@ fn manifest_move_create_album_aborts_cleanly_when_second_destination_ancestor_un
         .unwrap();
     drop(conn);
 
-    // Seed one valid entry so we verify byte-for-byte Operation Journal preservation.
+    // Seed one valid entry so we verify byte-for-byte Catalog and Operation Journal preservation.
     let seed = run_bin(
         &["--db", db_str, "--json", "rate", "3", &id1.to_string()],
         &[],
     );
     assert!(seed.status.success());
+    let db_before = fs::read(&db).unwrap();
     let oplog_before = fs::read_to_string(&oplog_path).unwrap();
 
     let manifest = tmp.path().join("move_manifest.json");
@@ -654,6 +662,8 @@ fn manifest_move_create_album_aborts_cleanly_when_second_destination_ancestor_un
     ]);
     fs::write(&manifest, serde_json::to_string(&body).unwrap()).unwrap();
 
+    // Note: Unix pre-flight (faccessat W_OK|X_OK) rejects 0o555/0o666 before execute_disk_plan;
+    // mid-batch mkdir rollback after dir 1 succeeds is covered by the Tier 1 unit test in fs_ops.rs.
     for mode in [0o555u32, 0o666u32] {
         fs::set_permissions(&ro_parent, PermissionsExt::from_mode(mode)).unwrap();
         let out = run_bin(
@@ -670,13 +680,12 @@ fn manifest_move_create_album_aborts_cleanly_when_second_destination_ancestor_un
         );
         fs::set_permissions(&ro_parent, PermissionsExt::from_mode(0o755)).unwrap();
 
-        assert!(!out.status.success(), "mode {mode:#o} must fail");
-        let err_json: Value = serde_json::from_slice(&out.stderr).unwrap();
-        assert_eq!(err_json["code"], "IO_ERROR", "mode {mode:#o}: {err_json}");
+        assert_err_code(&out, "IO_ERROR", &format!("manifest move mode {mode:#o}"));
         assert!(!root.join("new_ok_dir").exists());
         assert!(!ro_parent.join("blocked").exists());
         assert!(root.join("album_a/shot.png").is_file());
         assert!(root.join("album_a/two.png").is_file());
+        assert_eq!(fs::read(&db).unwrap(), db_before);
         assert_eq!(fs::read_to_string(&oplog_path).unwrap(), oplog_before);
     }
 
@@ -754,38 +763,49 @@ fn album_move_and_rename_preserve_subtree_on_busy_readonly_and_unwritable_parent
         );
         fs::set_permissions(&album_ro, PermissionsExt::from_mode(0o755)).unwrap();
 
-        for (label, out) in [("direct", mv_direct), ("create-parents", mv_parents)] {
-            assert!(!out.status.success(), "{label} mode {mode:#o} must fail");
-            let err_json: Value = serde_json::from_slice(&out.stderr).unwrap();
-            assert_eq!(
-                err_json["code"], "IO_ERROR",
-                "{label} {mode:#o}: {err_json}"
-            );
-        }
+        assert_err_code(
+            &mv_direct,
+            "IO_ERROR",
+            &format!("album move direct mode {mode:#o}"),
+        );
+        assert_err_code(
+            &mv_parents,
+            "IO_ERROR",
+            &format!("album move create-parents mode {mode:#o}"),
+        );
     }
 
-    // 2. Unwritable source parent (Collection Root) blocks album rename
-    fs::set_permissions(&root, PermissionsExt::from_mode(0o555)).unwrap();
-    let ro_rename = run_bin(
-        &[
-            "--db",
-            db_str,
-            "--json",
-            "album",
-            "rename",
-            "/album_a",
-            "renamed_a",
-        ],
-        &[],
-    );
-    fs::set_permissions(&root, PermissionsExt::from_mode(0o755)).unwrap();
-    assert!(!ro_rename.status.success());
-    assert_eq!(
-        serde_json::from_slice::<Value>(&ro_rename.stderr).unwrap()["code"],
-        "IO_ERROR"
-    );
+    // 2. Unwritable source parent (Collection Root, 0o555 and 0o666) blocks album rename
+    for mode in [0o555u32, 0o666u32] {
+        fs::set_permissions(&root, PermissionsExt::from_mode(mode)).unwrap();
+        let ro_parent_rename = run_bin(
+            &[
+                "--db",
+                db_str,
+                "--json",
+                "album",
+                "rename",
+                "/album_a",
+                "renamed_a",
+            ],
+            &[],
+        );
+        fs::set_permissions(&root, PermissionsExt::from_mode(0o755)).unwrap();
+        // Under 0o666 (no +x on root), symlink_metadata(root/album_a) fails with EACCES,
+        // which validate_and_plan_album_move currently maps to NOT_FOUND rather than IO_ERROR.
+        let expected_code = if mode == 0o555 {
+            "IO_ERROR"
+        } else {
+            "NOT_FOUND"
+        };
+        assert_err_code(
+            &ro_parent_rename,
+            expected_code,
+            &format!("album rename ro parent mode {mode:#o}"),
+        );
+    }
 
-    // 3. SQLITE_BUSY and read-only DB (0o444) preserve nested subtree & descendants
+    // 3. SQLITE_BUSY and read-only Catalog (0o444) preserve nested subtree & descendants
     let (release_tx, holder) = spawn_lock_holder(&db, "BEGIN IMMEDIATE;");
     let busy_env = [("DIGIKAM_CLI_BUSY_TIMEOUT_MS", OsStr::new("150"))];
     let busy_move = run_bin(
@@ -810,7 +830,7 @@ fn album_move_and_rename_preserve_subtree_on_busy_readonly_and_unwritable_parent
     holder.join().unwrap();
 
     fs::set_permissions(&db, PermissionsExt::from_mode(0o444)).unwrap();
-    let ro_move = run_bin(
+    let ro_move_db = run_bin(
         &[
             "--db", db_str, "--json", "album", "move", "/album_a", "--to", "/album_c",
         ],
@@ -833,15 +853,10 @@ fn album_move_and_rename_preserve_subtree_on_busy_readonly_and_unwritable_parent
     for (label, out) in [
         ("busy album move", busy_move),
         ("busy album rename", busy_rename),
-        ("ro album move", ro_move),
+        ("ro album move", ro_move_db),
         ("ro album rename", ro_rename_db),
     ] {
-        assert!(!out.status.success(), "{label} must fail");
-        assert_eq!(
-            serde_json::from_slice::<Value>(&out.stderr).unwrap()["code"],
-            "SQLITE_ERROR",
-            "{label}"
-        );
+        assert_err_code(&out, "SQLITE_ERROR", label);
     }
 
     assert!(root.join("album_a/shot.png").is_file());
@@ -849,17 +864,35 @@ fn album_move_and_rename_preserve_subtree_on_busy_readonly_and_unwritable_parent
     assert!(!root.join("album_c").exists());
     assert!(!root.join("renamed_a").exists());
     assert!(!album_ro.join("moved").exists());
+    assert!(!album_ro.join("nested").exists());
     assert_eq!(fs::read_to_string(&oplog_path).unwrap(), oplog_before);
 
     let conn = Connection::open(&db).unwrap();
-    let rels: Vec<String> = conn
-        .prepare("SELECT relativePath FROM Albums WHERE relativePath LIKE '/album_a%' ORDER BY relativePath")
+    let all_albums: Vec<String> = conn
+        .prepare("SELECT relativePath FROM Albums ORDER BY relativePath")
         .unwrap()
         .query_map([], |r| r.get(0))
         .unwrap()
         .map(Result::unwrap)
         .collect();
-    assert_eq!(rels, vec!["/album_a", "/album_a/sub"]);
+    assert_eq!(
+        all_albums,
+        vec!["/", "/album_a", "/album_a/sub", "/album_b", "/album_ro"]
+    );
+    let all_items: Vec<(String, String)> = conn
+        .prepare("SELECT i.name, a.relativePath FROM Images i JOIN Albums a ON a.id = i.album ORDER BY i.name")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        all_items,
+        vec![
+            ("nested.png".to_string(), "/album_a/sub".to_string()),
+            ("shot.png".to_string(), "/album_a".to_string()),
+        ]
+    );
 }
 
 #[cfg(unix)]
@@ -869,8 +902,16 @@ fn undo_last_fault_paths_for_item_and_album_moves_leave_tx_unreverted() {
     let db_str = db.to_str().unwrap();
     let oplog_path = PathBuf::from(format!("{db_str}.oplog.jsonl"));
     let id_str = item_id.to_string();
+    let busy_env = [("DIGIKAM_CLI_BUSY_TIMEOUT_MS", OsStr::new("150"))];
 
-    // --- Part 1: Item move undo faults ---
+    // Add a paired Sidecar so missing-Sidecar undo failure is exercised too.
+    fs::write(
+        root.join("album_a/shot.png.xmp"),
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"/></x:xmpmeta>"#,
+    )
+    .unwrap();
+
+    // --- Part 1: Item move undo faults (with paired Sidecar) ---
     let mv_item = run_bin(
         &[
             "--db", db_str, "--json", "move", "--to", "/album_b", &id_str,
@@ -884,60 +925,75 @@ fn undo_last_fault_paths_for_item_and_album_moves_leave_tx_unreverted() {
         .to_string();
     let oplog_after_item_move = fs::read_to_string(&oplog_path).unwrap();
 
-    // 1a. Unwritable original album dir (0o555)
     let album_a = root.join("album_a");
     fs::set_permissions(&album_a, PermissionsExt::from_mode(0o555)).unwrap();
     let undo_ro = run_bin(&["--db", db_str, "--json", "undo", "--last"], &[]);
     fs::set_permissions(&album_a, PermissionsExt::from_mode(0o755)).unwrap();
-    assert!(!undo_ro.status.success());
-    assert_eq!(
-        serde_json::from_slice::<Value>(&undo_ro.stderr).unwrap()["code"],
-        "IO_ERROR"
-    );
+    assert_err_code(&undo_ro, "IO_ERROR", "item undo ro original album");
 
-    // 1b. Destination occupied by a colliding file
     let collider = album_a.join("shot.png");
     fs::write(&collider, minimal_png()).unwrap();
     let undo_collide = run_bin(&["--db", db_str, "--json", "undo", "--last"], &[]);
     fs::remove_file(&collider).unwrap();
-    assert!(!undo_collide.status.success());
-    assert_eq!(
-        serde_json::from_slice::<Value>(&undo_collide.stderr).unwrap()["code"],
-        "ALREADY_EXISTS"
-    );
+    assert_err_code(&undo_collide, "ALREADY_EXISTS", "item undo collision");
 
-    // 1c. Moved file missing on disk
-    let moved_file = root.join("album_b/shot.png");
-    let stashed_file = root.join("album_b/.stashed.png");
-    fs::rename(&moved_file, &stashed_file).unwrap();
+    let moved_item = root.join("album_b/shot.png");
+    let stashed_item = root.join("album_b/.stashed.png");
+    fs::rename(&moved_item, &stashed_item).unwrap();
     let undo_missing = run_bin(&["--db", db_str, "--json", "undo", "--last"], &[]);
-    fs::rename(&stashed_file, &moved_file).unwrap();
-    assert!(!undo_missing.status.success());
-    assert_eq!(
-        serde_json::from_slice::<Value>(&undo_missing.stderr).unwrap()["code"],
-        "NOT_FOUND"
-    );
+    fs::rename(&stashed_item, &moved_item).unwrap();
+    assert_err_code(&undo_missing, "NOT_FOUND", "item undo missing item");
 
-    // 1d. SQLITE_BUSY during undo --last
+    let moved_sc = root.join("album_b/shot.png.xmp");
+    let stashed_sc = root.join("album_b/.stashed.png.xmp");
+    fs::rename(&moved_sc, &stashed_sc).unwrap();
+    let undo_missing_sc = run_bin(&["--db", db_str, "--json", "undo", "--last"], &[]);
+    fs::rename(&stashed_sc, &moved_sc).unwrap();
+    assert_err_code(&undo_missing_sc, "NOT_FOUND", "item undo missing sidecar");
+
     let (release_tx, holder) = spawn_lock_holder(&db, "BEGIN IMMEDIATE;");
-    let busy_env = [("DIGIKAM_CLI_BUSY_TIMEOUT_MS", OsStr::new("150"))];
     let undo_busy = run_bin(&["--db", db_str, "--json", "undo", "--last"], &busy_env);
     let _ = release_tx.send(());
     holder.join().unwrap();
-    assert!(!undo_busy.status.success());
-    assert_eq!(
-        serde_json::from_slice::<Value>(&undo_busy.stderr).unwrap()["code"],
-        "SQLITE_ERROR"
-    );
+    assert_err_code(&undo_busy, "SQLITE_ERROR", "item undo busy");
 
-    assert!(root.join("album_b/shot.png").is_file());
+    assert!(moved_item.is_file());
+    assert!(moved_sc.is_file());
     assert!(!root.join("album_a/shot.png").exists());
     assert_eq!(
         fs::read_to_string(&oplog_path).unwrap(),
         oplog_after_item_move
     );
 
-    // --- Part 2: Album move undo faults ---
+    // --- Part 2: Item rename undo faults ---
+    let rn_item = run_bin(
+        &["--db", db_str, "--json", "rename", &id_str, "renamed.png"],
+        &[],
+    );
+    assert!(rn_item.status.success());
+    let tx_rename = serde_json::from_slice::<Value>(&rn_item.stdout).unwrap()["tx_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let oplog_after_rename = fs::read_to_string(&oplog_path).unwrap();
+
+    let album_b = root.join("album_b");
+    fs::set_permissions(&album_b, PermissionsExt::from_mode(0o555)).unwrap();
+    let rn_undo_ro = run_bin(&["--db", db_str, "--json", "undo", "--last"], &[]);
+    fs::set_permissions(&album_b, PermissionsExt::from_mode(0o755)).unwrap();
+    assert_err_code(&rn_undo_ro, "IO_ERROR", "rename undo ro album");
+
+    let renamed_item = album_b.join("renamed.png");
+    let stashed_rn = album_b.join(".stashed_rn.png");
+    fs::rename(&renamed_item, &stashed_rn).unwrap();
+    let rn_undo_missing = run_bin(&["--db", db_str, "--json", "undo", "--last"], &[]);
+    fs::rename(&stashed_rn, &renamed_item).unwrap();
+    assert_err_code(&rn_undo_missing, "NOT_FOUND", "rename undo missing item");
+
+    assert!(renamed_item.is_file());
+    assert_eq!(fs::read_to_string(&oplog_path).unwrap(), oplog_after_rename);
+
+    // --- Part 3: Album move undo faults ---
     let mv_album = run_bin(
         &[
             "--db",
@@ -958,63 +1014,57 @@ fn undo_last_fault_paths_for_item_and_album_moves_leave_tx_unreverted() {
         .to_string();
     let oplog_after_album_move = fs::read_to_string(&oplog_path).unwrap();
 
-    // 2a. Unwritable original parent dir (Collection Root 0o555)
     fs::set_permissions(&root, PermissionsExt::from_mode(0o555)).unwrap();
     let alb_undo_ro = run_bin(&["--db", db_str, "--json", "undo", "--last"], &[]);
     fs::set_permissions(&root, PermissionsExt::from_mode(0o755)).unwrap();
-    assert!(!alb_undo_ro.status.success());
-    assert_eq!(
-        serde_json::from_slice::<Value>(&alb_undo_ro.stderr).unwrap()["code"],
-        "IO_ERROR"
-    );
+    assert_err_code(&alb_undo_ro, "IO_ERROR", "album undo ro parent");
 
-    // 2b. Original album path occupied on disk
-    let colliding_dir = root.join("album_b");
-    fs::create_dir_all(&colliding_dir).unwrap();
+    let colliding_album = root.join("album_b");
+    fs::create_dir_all(&colliding_album).unwrap();
     let alb_undo_collide = run_bin(&["--db", db_str, "--json", "undo", "--last"], &[]);
-    fs::remove_dir(&colliding_dir).unwrap();
-    assert!(!alb_undo_collide.status.success());
-    assert_eq!(
-        serde_json::from_slice::<Value>(&alb_undo_collide.stderr).unwrap()["code"],
-        "ALREADY_EXISTS"
-    );
+    fs::remove_dir(&colliding_album).unwrap();
+    assert_err_code(&alb_undo_collide, "ALREADY_EXISTS", "album undo collision");
 
-    // 2c. Moved album missing on disk
-    let moved_dir = root.join("album_b_moved");
-    let stashed_dir = root.join("album_b_stashed");
-    fs::rename(&moved_dir, &stashed_dir).unwrap();
+    let moved_album = root.join("album_b_moved");
+    let stashed_album = root.join("album_b_stashed");
+    fs::rename(&moved_album, &stashed_album).unwrap();
     let alb_undo_missing = run_bin(&["--db", db_str, "--json", "undo", "--last"], &[]);
-    fs::rename(&stashed_dir, &moved_dir).unwrap();
-    assert!(!alb_undo_missing.status.success());
-    assert_eq!(
-        serde_json::from_slice::<Value>(&alb_undo_missing.stderr).unwrap()["code"],
-        "NOT_FOUND"
-    );
+    fs::rename(&stashed_album, &moved_album).unwrap();
+    assert_err_code(&alb_undo_missing, "NOT_FOUND", "album undo missing album");
 
-    // 2d. SQLITE_BUSY during album undo --last
     let (release_tx, holder) = spawn_lock_holder(&db, "BEGIN IMMEDIATE;");
     let alb_undo_busy = run_bin(&["--db", db_str, "--json", "undo", "--last"], &busy_env);
     let _ = release_tx.send(());
     holder.join().unwrap();
-    assert!(!alb_undo_busy.status.success());
-    assert_eq!(
-        serde_json::from_slice::<Value>(&alb_undo_busy.stderr).unwrap()["code"],
-        "SQLITE_ERROR"
-    );
+    assert_err_code(&alb_undo_busy, "SQLITE_ERROR", "album undo busy");
 
-    assert!(root.join("album_b_moved/shot.png").is_file());
+    assert!(root.join("album_b_moved/renamed.png").is_file());
+    assert!(root.join("album_b_moved/renamed.png.xmp").is_file());
     assert!(!root.join("album_b").exists());
     assert_eq!(
         fs::read_to_string(&oplog_path).unwrap(),
         oplog_after_album_move
     );
 
-    // Verify both original transactions remain un-reverted in history.
+    let conn = Connection::open(&db).unwrap();
+    let (item_name, item_album): (String, String) = conn
+        .query_row(
+            "SELECT i.name, a.relativePath FROM Images i JOIN Albums a ON a.id = i.album WHERE i.id = ?1",
+            [item_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (item_name.as_str(), item_album.as_str()),
+        ("renamed.png", "/album_b_moved")
+    );
+
+    // Verify all three original transactions remain un-reverted in history.
     let hist_out = run_bin(&["--db", db_str, "--json", "history"], &[]);
     assert!(hist_out.status.success());
     let hist: Vec<Value> = serde_json::from_slice(&hist_out.stdout).unwrap();
-    assert_eq!(hist.len(), 2);
-    for expected_tx in [&tx_item, &tx_album] {
+    assert_eq!(hist.len(), 3);
+    for expected_tx in [&tx_item, &tx_rename, &tx_album] {
         let entry = hist
             .iter()
             .find(|e| e["tx_id"].as_str() == Some(expected_tx.as_str()))
