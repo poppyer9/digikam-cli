@@ -10,7 +10,8 @@ use walkdir::WalkDir;
 use digikam_cli::doctor::run_doctor;
 use digikam_cli::error::CliError;
 use digikam_cli::fs_ops::{
-    mutate_move_manifest, mutate_move_to, mutate_rename_manifest, mutate_rename_single,
+    mutate_album_move, mutate_album_rename, mutate_move_manifest, mutate_move_to,
+    mutate_rename_manifest, mutate_rename_single,
 };
 use digikam_cli::oplog::{
     read_journal, resolve_oplog_path, run_undo, MutationOptions, MutationReport,
@@ -1015,5 +1016,103 @@ proptest! {
             // Assert all 3 invariants after EVERY step (both success and rejected failure).
             model.verify_invariants()?;
         }
+    }
+
+    #[test]
+    fn prop_album_move_rename_undo_roundtrip(
+        dest_parent in prop::sample::select(vec!["/Archive", "/2026", "/Archive/2026"]),
+        dest_leaf in "[a-zA-Z0-9_-]{2,10}",
+        renamed_leaf in "[a-zA-Z0-9_-]{2,10}",
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("digikam4.db");
+        let root_path = tmp.path().join("photos");
+        init_catalog(&db_path, false).unwrap();
+
+        let mut img_a = minimal_png();
+        img_a.extend_from_slice(b"alb-a");
+        let mut img_b = minimal_png();
+        img_b.extend_from_slice(b"alb-b");
+        fs::create_dir_all(root_path.join("2026/src/sub")).unwrap();
+        fs::write(root_path.join("2026/src/a.png"), &img_a).unwrap();
+        fs::write(root_path.join("2026/src/sub/b.png"), &img_b).unwrap();
+
+        let mut sink = std::io::sink();
+        run_scan(
+            &ScanOptions {
+                db_path: db_path.clone(),
+                root_path: root_path.clone(),
+                media: MediaFilter::All,
+                full_rescan: false,
+                no_exiftool: true,
+                exiftool_only: false,
+                prune_missing: false,
+                ignore_globs: Vec::new(),
+                include_hidden: false,
+                jobs: Some(1),
+                force: false,
+            },
+            &mut sink,
+        )
+        .unwrap();
+
+        let snapshot = |db: &Path| -> BTreeMap<i64, (String, String)> {
+            let conn = Connection::open(db).unwrap();
+            let mut stmt = conn
+                .prepare("SELECT i.id, a.relativePath, i.name FROM Images i JOIN Albums a ON a.id = i.album")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+
+        let before = snapshot(&db_path);
+        let to_album = format!("{dest_parent}/{dest_leaf}");
+        let mut committed_txs = 0usize;
+
+        let mv_report = mutate_album_move(
+            &db_path,
+            "/2026/src",
+            &to_album,
+            None,
+            true,
+            &MutationOptions::default(),
+            &mut sink,
+        )
+        .unwrap();
+        if mv_report.committed {
+            committed_txs += 1;
+            let after_move = snapshot(&db_path);
+            prop_assert_eq!(after_move.len(), before.len());
+            for (id, (_, name)) in &before {
+                prop_assert_eq!(&after_move[id].1, name);
+                prop_assert!(after_move[id].0.starts_with(&to_album));
+            }
+
+            let ren_report = mutate_album_rename(
+                &db_path,
+                &to_album,
+                &renamed_leaf,
+                None,
+                &MutationOptions::default(),
+                &mut sink,
+            )
+            .unwrap();
+            if ren_report.committed {
+                committed_txs += 1;
+            }
+        }
+
+        for _ in 0..committed_txs {
+            let undo_report = run_undo(&db_path, None, true, &MutationOptions::default(), &mut sink).unwrap();
+            prop_assert!(undo_report.committed);
+        }
+
+        prop_assert_eq!(snapshot(&db_path), before);
+        prop_assert!(root_path.join("2026/src/a.png").is_file());
+        prop_assert!(root_path.join("2026/src/sub/b.png").is_file());
+        let doctor = run_doctor(&db_path, &mut sink).unwrap();
+        prop_assert!(doctor.healthy);
     }
 }

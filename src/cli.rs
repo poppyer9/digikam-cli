@@ -595,7 +595,7 @@ pub enum Command {
         #[command(flatten)]
         mutation: MutationFlags,
     },
-    /// Move or rename an entire Album directory (and its sub-albums) on disk and in Catalog
+    /// Move or rename an entire Album (and its sub-albums) on disk and in Catalog
     Album {
         #[command(subcommand)]
         action: AlbumCommand,
@@ -604,7 +604,7 @@ pub enum Command {
 
 #[derive(Debug, Subcommand)]
 pub enum AlbumCommand {
-    /// Move an Album directory (and all sub-albums) to a new path within the same Collection Root
+    /// Move an Album (and all sub-albums) to a new path within the same Collection Root
     #[command(
         after_help = "Examples:\n  digikam-cli album move /2026/inbox --to /2026/archive/inbox --create-parents --dry-run\n  digikam-cli album move /2025/trip --to /Archive/2025-trip --create-parents"
     )]
@@ -621,14 +621,14 @@ pub enum AlbumCommand {
         #[arg(long, value_name = "ROOT_ID")]
         root: Option<i64>,
 
-        /// Create missing destination parent directories on disk and in Catalog
+        /// Create missing destination parent Albums on disk and in Catalog
         #[arg(long)]
         create_parents: bool,
 
         #[command(flatten)]
         mutation: MutationFlags,
     },
-    /// Rename an Album directory in place (preserving all Item IDs, tags, ratings, and sub-albums)
+    /// Rename an Album in place (preserving all Item IDs, tags, ratings, and sub-albums)
     #[command(
         after_help = "Examples:\n  digikam-cli album rename /2026/trip 2026-05-tokyo --dry-run\n  digikam-cli album rename /2026/trip 2026-05-tokyo"
     )]
@@ -637,7 +637,7 @@ pub enum AlbumCommand {
         #[arg(value_name = "ALBUM_PATH")]
         album_path: String,
 
-        /// New directory name (single segment without '/')
+        /// New Album name (single path segment without '/')
         #[arg(value_name = "NEW_NAME")]
         new_name: String,
 

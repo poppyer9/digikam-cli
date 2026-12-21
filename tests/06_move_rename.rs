@@ -1260,3 +1260,86 @@ fn album_rename_and_guards_multi_root_like_escape_and_out_of_order_undo() {
     assert!(!root2.join("year2026").exists());
     assert!(!root2.join("final2026").exists());
 }
+
+#[test]
+fn album_move_is_case_sensitive_on_siblings_supports_case_only_rename_and_checks_catalog_parent() {
+    let tmp = TempDir::new().unwrap();
+    let db = tmp.path().join("digikam4.db");
+    let root = tmp.path().join("photos");
+
+    let (code, stdout, stderr) = run_cli(&["init", db.to_str().unwrap()]);
+    assert_eq!(code, 0, "init failed: {stdout} {stderr}");
+
+    for (rel, tag) in [
+        ("2026/trip/sub/a.png", b"lower-a".as_slice()),
+        ("2026/Trip/sub/b.png", b"upper-b".as_slice()),
+    ] {
+        let mut bytes = minimal_png();
+        bytes.extend_from_slice(tag);
+        write_file(&root.join(rel), &bytes);
+    }
+
+    let db_str = db.to_str().unwrap();
+    let (code, stdout, stderr) =
+        run_cli(&["--db", db_str, "--json", "scan", root.to_str().unwrap()]);
+    assert_eq!(code, 0, "scan failed: {stdout} {stderr}");
+
+    // 1. Moving /2026/trip must NOT touch case-differing sibling /2026/Trip/sub.
+    let (code, out, stderr) = run_cli(&[
+        "--db",
+        db_str,
+        "--json",
+        "album",
+        "move",
+        "/2026/trip",
+        "--to",
+        "/2026/tokyo",
+    ]);
+    assert_eq!(code, 0, "album move /2026/trip failed: {stderr}");
+    let res: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(res["ops"][0]["descendant_count"], 1);
+    assert!(root.join("2026/tokyo/sub/a.png").is_file());
+    assert!(root.join("2026/Trip/sub/b.png").is_file());
+
+    let (code, qout, stderr) = run_cli(&[
+        "--db",
+        db_str,
+        "--json",
+        "query",
+        "--album",
+        "/2026/Trip/sub",
+    ]);
+    assert_eq!(code, 0, "query /2026/Trip/sub failed: {stderr}");
+    assert_eq!(serde_json::from_str::<Vec<Value>>(&qout).unwrap().len(), 1);
+
+    // 2. Case-only rename /2026/tokyo -> /2026/Tokyo succeeds cleanly (not blocked by own sub-album).
+    let (code, _, stderr) = run_cli(&[
+        "--db",
+        db_str,
+        "--json",
+        "album",
+        "rename",
+        "/2026/tokyo",
+        "Tokyo",
+    ]);
+    assert_eq!(code, 0, "case-only album rename failed: {stderr}");
+    assert!(root.join("2026/Tokyo/sub/a.png").is_file());
+    assert!(!root.join("2026/tokyo").exists());
+
+    // 3. Parent existing on disk (unscanned) without a Catalog row is rejected unless --create-parents.
+    std::fs::create_dir_all(root.join("UnscannedParent")).unwrap();
+    let (code, _, err) = run_cli(&[
+        "--db",
+        db_str,
+        "album",
+        "move",
+        "/2026/Tokyo",
+        "--to",
+        "/UnscannedParent/Tokyo",
+    ]);
+    assert_eq!(
+        code, 4,
+        "missing Catalog parent without --create-parents must fail with NotFound (4): {err}"
+    );
+    assert!(err.contains("--create-parents"), "err={err}");
+}
