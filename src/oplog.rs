@@ -893,22 +893,83 @@ where
     P: FnOnce(&Connection) -> Result<(Vec<JournalOp>, crate::fs_ops::DiskPlan), CliError>,
     E: FnOnce(&Transaction<'_>, &[JournalOp]) -> Result<Vec<JournalOp>, CliError>,
 {
+    commit_and_journal_with_fs_inner(
+        db_path,
+        opts,
+        command,
+        target_items,
+        reverts_tx_id,
+        plan_ops,
+        apply_in_tx,
+        open_oplog_append,
+        stderr,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_and_journal_with_fs_inner<P, E, O>(
+    db_path: &Path,
+    opts: &MutationOptions<'_>,
+    command: String,
+    target_items: usize,
+    reverts_tx_id: Option<String>,
+    plan_ops: P,
+    apply_in_tx: E,
+    open_oplog: O,
+    stderr: &mut dyn Write,
+) -> Result<MutationReport, CliError>
+where
+    P: FnOnce(&Connection) -> Result<(Vec<JournalOp>, crate::fs_ops::DiskPlan), CliError>,
+    E: FnOnce(&Transaction<'_>, &[JournalOp]) -> Result<Vec<JournalOp>, CliError>,
+    O: FnOnce(&Path) -> Result<fs::File, CliError>,
+{
     let (mut conn, _) = open_for_write(db_path, opts.force)?;
     let oplog_path = resolve_oplog_path(db_path, opts.custom_oplog);
-    let (planned_ops, disk_plan) = plan_ops(&conn)?;
-    let created_albums = collect_created_albums(&planned_ops, &disk_plan);
 
-    if opts.dry_run || planned_ops.is_empty() {
+    if opts.dry_run {
+        let (planned_ops, disk_plan) = plan_ops(&conn)?;
+        let created_albums = collect_created_albums(&planned_ops, &disk_plan);
         return Ok(MutationReport {
             db_path: db_path.display().to_string(),
             oplog_path: oplog_path.display().to_string(),
             command,
-            dry_run: opts.dry_run,
+            dry_run: true,
             committed: false,
             tx_id: None,
             backup_path: None,
             target_items,
             changed_count: planned_ops.len(),
+            created_albums,
+            ops: planned_ops,
+        });
+    }
+
+    // Reject read-only Catalogs explicitly: in WAL mode, SQLite lets `BEGIN IMMEDIATE`
+    // succeed when `-shm` is writable and defers `SQLITE_READONLY` until the first write.
+    if conn.is_readonly(rusqlite::MAIN_DB)? {
+        return Err(CliError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY),
+            Some("attempt to write a readonly database".to_string()),
+        )));
+    }
+
+    // Acquire the SQLite write lock before planning or touching disk so lock contention
+    // and read-only Catalogs fail fast with zero disk churn and no TOCTOU window.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (planned_ops, disk_plan) = plan_ops(&tx)?;
+    let created_albums = collect_created_albums(&planned_ops, &disk_plan);
+
+    if planned_ops.is_empty() {
+        return Ok(MutationReport {
+            db_path: db_path.display().to_string(),
+            oplog_path: oplog_path.display().to_string(),
+            command,
+            dry_run: false,
+            committed: false,
+            tx_id: None,
+            backup_path: None,
+            target_items,
+            changed_count: 0,
             created_albums,
             ops: planned_ops,
         });
@@ -925,15 +986,27 @@ where
     };
 
     // Open/verify journal file handle before touching disk or committing SQLite.
-    let mut oplog_file = open_oplog_append(&oplog_path)?;
+    let mut oplog_file = open_oplog(&oplog_path)?;
 
     let mut disk_guard = crate::fs_ops::execute_disk_plan(&disk_plan)?;
 
-    let committed_ops = {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let ops = apply_in_tx(&tx, &planned_ops)?;
-        tx.commit()?;
-        ops
+    let tx_result = match apply_in_tx(&tx, &planned_ops) {
+        Ok(ops) => tx.commit().map(|()| ops).map_err(CliError::from),
+        Err(err) => {
+            drop(tx);
+            Err(err)
+        }
+    };
+    let committed_ops = match tx_result {
+        Ok(ops) => ops,
+        Err(db_err) => {
+            if let Err(rb_err) = disk_guard.rollback() {
+                return Err(CliError::Other(format!(
+                    "{db_err} (rollback warning: {rb_err})"
+                )));
+            }
+            return Err(db_err);
+        }
     };
     disk_guard.disarm();
 
@@ -962,7 +1035,13 @@ where
         reverts_tx_id,
         ops: committed_ops.clone(),
     };
-    write_journal_entry(&mut oplog_file, &entry)?;
+    if let Err(err) = write_journal_entry(&mut oplog_file, &entry) {
+        return Err(CliError::Other(format!(
+            "WARNING: disk and Catalog changes were ALREADY COMMITTED (tx_id={tx_id}), \
+             but appending to Operation Journal '{}' failed: {err}",
+            oplog_path.display()
+        )));
+    }
 
     Ok(MutationReport {
         db_path: db_path.display().to_string(),
@@ -1162,5 +1241,243 @@ mod tests {
             "random suffix lacks entropy: only {} unique",
             suffixes.len()
         );
+    }
+
+    fn setup_item_catalog() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf, i64) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = tmp.path().join("digikam4.db");
+        init_catalog(&db, false).unwrap();
+
+        let src_dir = tmp.path().join("src_album");
+        let dst_dir = tmp.path().join("dst_album");
+        fs::create_dir_all(&src_dir).unwrap();
+        let src_file = src_dir.join("shot.png");
+        fs::write(&src_file, b"imgdata").unwrap();
+
+        let conn = Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO AlbumRoots (label, status, type, identifier, specificPath, caseSensitivity)
+             VALUES ('R', 0, 1, 'volumeid:?path=/tmp', '/', 2)",
+            [],
+        )
+        .unwrap();
+        let root_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO Albums (albumRoot, relativePath) VALUES (?1, '/src_album')",
+            [root_id],
+        )
+        .unwrap();
+        let album_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO Images (album, name, status, category, fileSize, uniqueHash)
+             VALUES (?1, 'shot.png', 1, 1, 7, 'abc')",
+            [album_id],
+        )
+        .unwrap();
+        let item_id = conn.last_insert_rowid();
+        (tmp, db, src_file, dst_dir, item_id)
+    }
+
+    #[test]
+    fn post_disk_apply_failure_rolls_back_disk_and_preserves_db_and_oplog() {
+        let (_tmp, db, src_file, dst_dir, item_id) = setup_item_catalog();
+        let dst_file = dst_dir.join("shot.png");
+        let oplog_path = default_oplog_path(&db);
+        let mut sink = std::io::sink();
+        let opts = MutationOptions::default();
+
+        let sample_op = JournalOp::SetRating {
+            item_id,
+            before: None,
+            after: Some(5),
+        };
+        let err = commit_and_journal_with_fs_inner(
+            &db,
+            &opts,
+            "test post-disk failure".to_string(),
+            1,
+            None,
+            |_conn| {
+                Ok((
+                    vec![sample_op],
+                    crate::fs_ops::DiskPlan {
+                        dirs_to_create: vec![dst_dir.clone()],
+                        renames: vec![crate::fs_ops::DiskRenameStep {
+                            src: src_file.clone(),
+                            dst: dst_file.clone(),
+                        }],
+                    },
+                ))
+            },
+            |tx, _ops| {
+                // Confirm disk move already happened before DB phase failed.
+                assert!(dst_file.is_file());
+                tx.execute(
+                    "UPDATE ImageInformation SET rating = 5 WHERE imageid = ?1",
+                    [item_id],
+                )?;
+                Err(CliError::Other(
+                    "simulated post-disk DB failure".to_string(),
+                ))
+            },
+            open_oplog_append,
+            &mut sink,
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(err, CliError::Other(ref m) if m == "simulated post-disk DB failure"),
+            "original DB error must be preserved cleanly when rollback succeeds: {err:?}"
+        );
+        assert!(src_file.is_file(), "source file must be restored on disk");
+        assert!(!dst_file.exists());
+        assert!(!dst_dir.exists(), "created destination dir must be removed");
+        assert_eq!(fs::read_to_string(&oplog_path).unwrap(), "");
+
+        let conn = Connection::open(&db).unwrap();
+        let rating: Option<i64> = conn
+            .query_row(
+                "SELECT rating FROM ImageInformation WHERE imageid = ?1",
+                [item_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_ne!(rating, Some(5), "SQLite transaction must roll back");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn post_disk_apply_failure_surfaces_rollback_warning_when_disk_restore_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_tmp, db, src_file, dst_dir, item_id) = setup_item_catalog();
+        let dst_file = dst_dir.join("shot.png");
+        let mut sink = std::io::sink();
+        let opts = MutationOptions::default();
+
+        let sample_op = JournalOp::SetRating {
+            item_id,
+            before: None,
+            after: Some(5),
+        };
+        let err = commit_and_journal_with_fs_inner(
+            &db,
+            &opts,
+            "test rollback warning".to_string(),
+            1,
+            None,
+            |_conn| {
+                Ok((
+                    vec![sample_op],
+                    crate::fs_ops::DiskPlan {
+                        dirs_to_create: vec![dst_dir.clone()],
+                        renames: vec![crate::fs_ops::DiskRenameStep {
+                            src: src_file.clone(),
+                            dst: dst_file.clone(),
+                        }],
+                    },
+                ))
+            },
+            |_tx, _ops| {
+                // Make dst_dir read-only so rollback rename(dst -> src) fails with EACCES.
+                fs::set_permissions(&dst_dir, PermissionsExt::from_mode(0o555)).unwrap();
+                Err(CliError::Other("DB commit aborted".to_string()))
+            },
+            open_oplog_append,
+            &mut sink,
+        )
+        .unwrap_err();
+
+        // Restore permissions immediately so TempDir cleans up cleanly.
+        fs::set_permissions(&dst_dir, PermissionsExt::from_mode(0o755)).unwrap();
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains("DB commit aborted"),
+            "missing original DB error: {msg}"
+        );
+        assert!(
+            msg.contains("rollback warning:"),
+            "missing rollback warning: {msg}"
+        );
+        assert!(
+            msg.contains("failed to restore"),
+            "missing restore failure detail: {msg}"
+        );
+    }
+
+    #[test]
+    fn post_commit_oplog_append_failure_reports_committed_tx_id() {
+        let (_tmp, db, src_file, dst_dir, item_id) = setup_item_catalog();
+        let dst_file = dst_dir.join("shot.png");
+        let oplog_path = default_oplog_path(&db);
+        fs::write(&oplog_path, "").unwrap();
+        let mut sink = std::io::sink();
+        let opts = MutationOptions::default();
+
+        let sample_op = JournalOp::SetRating {
+            item_id,
+            before: None,
+            after: Some(4),
+        };
+        let err = commit_and_journal_with_fs_inner(
+            &db,
+            &opts,
+            "test post-commit oplog failure".to_string(),
+            1,
+            None,
+            |_conn| {
+                Ok((
+                    vec![sample_op],
+                    crate::fs_ops::DiskPlan {
+                        dirs_to_create: vec![dst_dir.clone()],
+                        renames: vec![crate::fs_ops::DiskRenameStep {
+                            src: src_file.clone(),
+                            dst: dst_file.clone(),
+                        }],
+                    },
+                ))
+            },
+            |tx, ops| {
+                tx.execute(
+                    "INSERT INTO ImageInformation (imageid, rating) VALUES (?1, 4)
+                     ON CONFLICT(imageid) DO UPDATE SET rating = 4",
+                    [item_id],
+                )?;
+                Ok(ops.to_vec())
+            },
+            // Open oplog read-only so write_journal_entry fails with real OS write error after commit.
+            |p| Ok(fs::File::open(p)?),
+            &mut sink,
+        )
+        .unwrap_err();
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains("ALREADY COMMITTED"),
+            "error must unmistakably state changes committed: {msg}"
+        );
+        assert!(
+            msg.contains("tx_id="),
+            "error must include generated tx_id: {msg}"
+        );
+        assert!(
+            msg.contains("Operation Journal"),
+            "error must specify Operation Journal append failure: {msg}"
+        );
+
+        // Verify disk and Catalog changes really remained committed (no spurious rollback).
+        assert!(dst_file.is_file());
+        assert!(!src_file.exists());
+        let conn = Connection::open(&db).unwrap();
+        let rating: i64 = conn
+            .query_row(
+                "SELECT rating FROM ImageInformation WHERE imageid = ?1",
+                [item_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rating, 4);
     }
 }

@@ -83,6 +83,10 @@ impl DiskRollbackGuard {
         self.armed = false;
     }
 
+    pub fn rollback(&mut self) -> Result<(), String> {
+        self.rollback_inner()
+    }
+
     fn rollback_inner(&mut self) -> Result<(), String> {
         if !self.armed {
             return Ok(());

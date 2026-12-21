@@ -180,7 +180,7 @@ fn sqlite_busy_exclusive_lock_aborts_cleanly_without_partial_writes_or_oplog_cor
 }
 
 #[test]
-fn sqlite_busy_immediate_lock_rolls_back_disk_move_without_oplog_entry() {
+fn sqlite_busy_immediate_lock_aborts_fs_mutations_before_touching_disk() {
     let (_tmp, db, root, item_id) = setup_scanned_catalog();
     let db_str = db.to_str().unwrap();
     let oplog_path = PathBuf::from(format!("{db_str}.oplog.jsonl"));
@@ -192,43 +192,105 @@ fn sqlite_busy_immediate_lock_rolls_back_disk_move_without_oplog_entry() {
     assert!(out.status.success());
     let oplog_before = fs::read_to_string(&oplog_path).unwrap();
 
-    // BEGIN IMMEDIATE allows pre-flight read queries, then blocks the CLI's BEGIN IMMEDIATE
-    // right after disk moves have executed — exercising DiskRollbackGuard + oplog safety.
+    // BEGIN IMMEDIATE blocks the CLI's write lock BEFORE plan_ops / execute_disk_plan run,
+    // so zero directories are created and zero files are renamed on disk.
     let (release_tx, holder) = spawn_lock_holder(&db, "BEGIN IMMEDIATE;");
     let busy_env = [("DIGIKAM_CLI_BUSY_TIMEOUT_MS", OsStr::new("150"))];
 
-    let move_out = run_bin(
+    let id_str = item_id.to_string();
+    let move_create = run_bin(
         &[
             "--db",
             db_str,
             "--json",
             "move",
             "--to",
-            "/album_b",
-            &item_id.to_string(),
+            "/new_album",
+            "--create-album",
+            &id_str,
         ],
         &busy_env,
     );
-    assert!(!move_out.status.success());
-    let err_json: Value = serde_json::from_slice(&move_out.stderr).unwrap();
-    assert_eq!(err_json["code"], "SQLITE_ERROR");
+    let rename_out = run_bin(
+        &["--db", db_str, "--json", "rename", &id_str, "renamed.png"],
+        &busy_env,
+    );
+    let album_move = run_bin(
+        &[
+            "--db", db_str, "--json", "album", "move", "/album_a", "--to", "/album_c",
+        ],
+        &busy_env,
+    );
+    let album_rename = run_bin(
+        &[
+            "--db",
+            db_str,
+            "--json",
+            "album",
+            "rename",
+            "/album_a",
+            "album_renamed",
+        ],
+        &busy_env,
+    );
+
+    #[cfg(unix)]
+    let move_into_ro_album = {
+        let album_b = root.join("album_b");
+        fs::set_permissions(&album_b, PermissionsExt::from_mode(0o555)).unwrap();
+        let out = run_bin(
+            &[
+                "--db", db_str, "--json", "move", "--to", "/album_b", &id_str,
+            ],
+            &busy_env,
+        );
+        fs::set_permissions(&album_b, PermissionsExt::from_mode(0o755)).unwrap();
+        out
+    };
 
     let _ = release_tx.send(());
     holder.join().unwrap();
 
-    // DiskRollbackGuard must have restored the file to album_a
+    for (label, out) in [
+        ("move --create-album", move_create),
+        ("rename", rename_out),
+        ("album move", album_move),
+        ("album rename", album_rename),
+    ] {
+        assert!(!out.status.success(), "{label} must fail under SQLITE_BUSY");
+        let err_json: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(
+            err_json["code"], "SQLITE_ERROR",
+            "{label} stderr={err_json}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        assert!(!move_into_ro_album.status.success());
+        let err_json: Value = serde_json::from_slice(&move_into_ro_album.stderr).unwrap();
+        assert_eq!(
+            err_json["code"], "SQLITE_ERROR",
+            "BEGIN IMMEDIATE must fail before pre-flight touches album_b: {err_json}"
+        );
+    }
+
     assert!(root.join("album_a/shot.png").is_file());
+    assert!(!root.join("new_album").exists());
     assert!(!root.join("album_b/shot.png").exists());
+    assert!(!root.join("album_c").exists());
+    assert!(!root.join("album_renamed").exists());
 
     let conn = Connection::open(&db).unwrap();
-    let album_rel: String = conn
+    let (album_rel, name): (String, String) = conn
         .query_row(
-            "SELECT a.relativePath FROM Images i JOIN Albums a ON a.id = i.album WHERE i.id = ?1",
+            "SELECT a.relativePath, i.name FROM Images i JOIN Albums a ON a.id = i.album WHERE i.id = ?1",
             [item_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
     assert_eq!(album_rel, "/album_a");
+    assert_eq!(name, "shot.png");
     assert_eq!(fs::read_to_string(&oplog_path).unwrap(), oplog_before);
 }
 
@@ -299,10 +361,8 @@ fn readonly_db_file_and_readonly_db_dir_abort_cleanly_without_corruption() {
     let oplog_before = fs::read_to_string(&oplog_path).unwrap();
 
     fs::set_permissions(&db, PermissionsExt::from_mode(0o444)).unwrap();
-    let ro_rate = run_bin(
-        &["--db", db_str, "--json", "rate", "5", &item_id.to_string()],
-        &[],
-    );
+    let id_str = item_id.to_string();
+    let ro_rate = run_bin(&["--db", db_str, "--json", "rate", "5", &id_str], &[]);
     let ro_scan = run_bin(
         &[
             "--db",
@@ -321,14 +381,67 @@ fn readonly_db_file_and_readonly_db_dir_abort_cleanly_without_corruption() {
             "--json",
             "move",
             "--to",
-            "/album_b",
-            &item_id.to_string(),
+            "/new_album",
+            "--create-album",
+            &id_str,
         ],
         &[],
     );
+    let ro_rename = run_bin(
+        &["--db", db_str, "--json", "rename", &id_str, "renamed.png"],
+        &[],
+    );
+    let ro_album_move = run_bin(
+        &[
+            "--db", db_str, "--json", "album", "move", "/album_a", "--to", "/album_c",
+        ],
+        &[],
+    );
+    let ro_album_rename = run_bin(
+        &[
+            "--db",
+            db_str,
+            "--json",
+            "album",
+            "rename",
+            "/album_a",
+            "album_renamed",
+        ],
+        &[],
+    );
+    let ro_dry_run = run_bin(
+        &[
+            "--db",
+            db_str,
+            "--json",
+            "move",
+            "--to",
+            "/album_b",
+            "--dry-run",
+            &id_str,
+        ],
+        &[],
+    );
+    let album_b = root.join("album_b");
+    fs::set_permissions(&album_b, PermissionsExt::from_mode(0o555)).unwrap();
+    let ro_move_ro_album = run_bin(
+        &[
+            "--db", db_str, "--json", "move", "--to", "/album_b", &id_str,
+        ],
+        &[],
+    );
+    fs::set_permissions(&album_b, PermissionsExt::from_mode(0o755)).unwrap();
     fs::set_permissions(&db, PermissionsExt::from_mode(0o644)).unwrap();
 
-    for (label, out) in [("rate", ro_rate), ("scan", ro_scan), ("move", ro_move)] {
+    for (label, out) in [
+        ("rate", ro_rate),
+        ("scan", ro_scan),
+        ("move", ro_move),
+        ("rename", ro_rename),
+        ("album move", ro_album_move),
+        ("album rename", ro_album_rename),
+        ("move into ro album", ro_move_ro_album),
+    ] {
         assert!(!out.status.success(), "{label} must fail on read-only DB");
         let err_json: Value = serde_json::from_slice(&out.stderr).unwrap();
         assert_eq!(
@@ -337,8 +450,20 @@ fn readonly_db_file_and_readonly_db_dir_abort_cleanly_without_corruption() {
         );
     }
 
+    assert!(
+        ro_dry_run.status.success(),
+        "move --dry-run must still work on read-only DB: {}",
+        String::from_utf8_lossy(&ro_dry_run.stderr)
+    );
+    let dry_json: Value = serde_json::from_slice(&ro_dry_run.stdout).unwrap();
+    assert_eq!(dry_json["dry_run"], true);
+    assert_eq!(dry_json["committed"], false);
+
     assert!(root.join("album_a/shot.png").is_file());
+    assert!(!root.join("new_album").exists());
     assert!(!root.join("album_b/shot.png").exists());
+    assert!(!root.join("album_c").exists());
+    assert!(!root.join("album_renamed").exists());
     assert_eq!(fs::read_to_string(&oplog_path).unwrap(), oplog_before);
 
     let conn = Connection::open(&db).unwrap();
