@@ -985,7 +985,14 @@ where
     crate::fs_ops::abort_if_interrupted(&mut disk_guard)?;
 
     let tx_result = match apply_in_tx(&tx, &planned_ops) {
-        Ok(ops) => tx.commit().map(|()| ops).map_err(CliError::from),
+        Ok(ops) => {
+            if crate::fs_ops::is_interrupted() {
+                drop(tx);
+                return Err(crate::fs_ops::abort_if_interrupted(&mut disk_guard)
+                    .expect_err("interrupted flag was true"));
+            }
+            tx.commit().map(|()| ops).map_err(CliError::from)
+        }
         Err(err) => {
             drop(tx);
             Err(err)
@@ -1028,6 +1035,12 @@ where
              but appending to Operation Journal '{}' failed: {err}",
             oplog_path.display()
         )));
+    }
+    if crate::fs_ops::is_interrupted() {
+        let _ = writeln!(
+            stderr,
+            "warning: interrupt signal received during commit; mutation finished cleanly (tx_id={tx_id})"
+        );
     }
 
     Ok(MutationReport {
