@@ -7,8 +7,8 @@ Agent-native, safety-first Rust CLI for [digiKam](https://www.digikam.org/)'s Co
 `digikam-cli` is built so coding agents and automation scripts can inspect and organize tens of thousands of **Items** in a few deterministic calls without risking silent **Catalog** corruption or data loss:
 
 - **Structured output & token-efficient queries:** Every command supports `--json`, `--ndjson` (streaming), and `DIGIKAM_OUTPUT=json|ndjson`. `query` adds `--count`, `--ids-only`, and `--fields id,full_path,rating,tags` so agents pull only what they need.
-- **Batch pipelines without shell loops:** All item mutations (`tag add/remove`, `rate`, `label`, `caption`, `move`, `rename`) accept multiple positional IDs or `--ids-from-stdin` (newline IDs, JSON arrays, or piped `query --ndjson` objects). `move` and `rename` also accept a JSON `--manifest <FILE|->`.
-- **Dry-run & pre-flight validation:** Every mutating command supports `--dry-run`. `move` and `rename` validate every source, destination, collision, and paired `.xmp` **Sidecar** before touching disk, with compensating disk rollback on unexpected OS errors.
+- **Batch pipelines without shell loops:** All item mutations (`tag add/remove`, `rate`, `label`, `caption`, `move`, `rename`) accept multiple positional IDs or `--ids-from-stdin` (newline IDs, JSON arrays, or piped `query --ndjson` objects). `move` and `rename` also accept a JSON `--manifest <FILE|->`. `album move` and `album rename` relocate entire **Album** subtrees in one `O(1)` directory rename with full undo support.
+- **Dry-run & pre-flight validation:** Every mutating command supports `--dry-run`. `move`, `rename`, and `album {move,rename}` acquire the SQLite write lock before touching disk, validate every source, destination, collision, effective Unix writability (`W_OK|X_OK`), same-device (`st_dev`), and paired `.xmp` **Sidecar**, and perform compensating disk rollback on OS errors or `SIGINT`/`SIGTERM`.
 - **Atomic transactions & external `undo`:** All **Catalog** writes run inside SQLite `BEGIN IMMEDIATE` transactions. Committed mutations append exact `before`/`after` records to an external **Operation Journal** (`<db>.oplog.jsonl`, leaving `digikam4.db` schema untouched) for `history` and surgical `undo <TX_ID>|--last` across both **Catalog** and disk.
 - **Strict safety guards:** Refuses writes on non-v17 schemas unless `--force` is passed, supports WAL-safe `backup <DEST>` and per-command `--backup`, and exposes **no hard-delete command** (move unwanted **Items** to a `/Trash` **Album** instead).
 
@@ -33,7 +33,7 @@ digikam-cli undo --last --dry-run
 ## 2. digiKam Compatibility
 
 - **Exact schema v17 fidelity:** `init` creates digiKam's exact SQLite tables, indexes, cascade/closure triggers (`insert_tagstree`, `move_tagstree`, `delete_tagstree`, `delete_image`, `delete_album`, `delete_tag`, `delete_albumroot`), `Settings`, and `_Digikam_Internal_Tags_` (pick/color labels).
-- **`uniqueHash` v3 & rescan avoidance:** `scan` computes digiKam's exact **Content Fingerprint** (first `100 KiB` + up to 5 × `25 KiB` sampled MD5 paired with `fileSize`), reads `.xmp` **Sidecars**, and stores `max(file_mtime, sidecar_mtime)` in UTC ISO-8601 so desktop digiKam opens the **Catalog** without redundant rescans.
+- **`uniqueHash` v3 & rescan avoidance:** `scan` computes digiKam's exact **Content Fingerprint** (first `100 KiB` + up to 5 × `25 KiB` sampled MD5 paired with `fileSize`), reads `.xmp` **Sidecars**, stores `max(file_mtime, sidecar_mtime)` in UTC ISO-8601 so desktop digiKam opens the **Catalog** without redundant rescans, commits in 250-item chunks so `SIGINT`/`SIGTERM` resumes cleanly, and reports throttled progress on stderr (`--progress auto|always|never`).
 - **Cross-device `relocate`:** Checkpoints and truncates the SQLite WAL (`PRAGMA wal_checkpoint(TRUNCATE)`) and rewrites `AlbumRoots` (`network`, `local-uuid`, `local-path`, plus `caseSensitivity`) cleanly between machines.
 - **Health checks (`doctor`):** Verifies `PRAGMA integrity_check`, schema version, WAL state, orphaned rows, broken **Collection Root** paths, and duplicate **Content Fingerprints**.
 
@@ -79,9 +79,9 @@ Environment variables: `DIGIKAM_DB` (default `digikam4.db` path), `DIGIKAM_OUTPU
 | :--- | :--- | :--- |
 | **Inspect** | `albums`, `tags`, `stats`, `duplicates`, `query` | `query` supports `--album`, `--tag`, `--rating`, `--unrated`, `--pick`, `--color`, `--after`/`--before`, `--camera`, `--has-gps`, `--duplicates`, `--untagged`, `--count`, `--ids-only`, `--fields` |
 | **Catalog Mutate** | `tag {create,rename,move,add,remove}`, `rate`, `label`, `caption` | Batch targeting via positional IDs or `--ids-from-stdin`; supports `--dry-run` and `--backup` |
-| **Disk + Catalog** | `move`, `rename` | Supports `--to` / `<ID> <NEW_NAME>` or JSON `--manifest <FILE\|->`; moves paired `.xmp` **Sidecars** alongside |
+| **Disk + Catalog** | `move`, `rename`, `album {move,rename}` | Supports `--to` / `<ID> <NEW_NAME>` or JSON `--manifest <FILE\|->` (moves paired `.xmp` **Sidecars** alongside); `album move`/`rename` handle entire subtrees via `O(1)` directory rename with `--root <ROOT_ID>` disambiguation |
 | **Journal** | `history`, `undo` | Inspect committed transactions and reverse individual or `--last` mutations across **Catalog** and disk |
-| **Lifecycle** | `init`, `scan`, `relocate`, `backup`, `doctor` | Strict schema v17 guard on writes unless `--force`; `relocate` supports `--type network \| local-uuid \| local-path` |
+| **Lifecycle** | `init`, `scan`, `relocate`, `backup`, `doctor` | Strict schema v17 guard on writes unless `--force`; `scan` supports chunked resumable commits and `--progress auto\|always\|never`; `relocate` supports `--type network \| local-uuid \| local-path` |
 
 | Exit Code | Meaning |
 | :--- | :--- |

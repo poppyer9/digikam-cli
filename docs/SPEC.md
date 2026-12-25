@@ -1,6 +1,6 @@
 # Spec: digikam-cli v1 Core CLI
 
-Status: ready-for-agent
+Status: implemented (v1)
 
 ## Problem Statement
 
@@ -76,6 +76,8 @@ Build `digikam-cli`, a standalone, single-binary Rust CLI (compilable as a stati
   - Provide a `backup <dest>` command (and optional `--backup` flag on mutating commands) using SQLite's `VACUUM INTO` / Online Backup API for consistent, WAL-safe disaster-recovery snapshots.
   - For disk + **Catalog** mutations (`move`, `rename`), run full pre-flight validation (existence, collision checks including paired `.xmp` **Sidecars**, destination album creation/writability) before touching disk; track completed disk renames so any mid-batch OS failure triggers compensating rollback on disk before rolling back the SQLite transaction.
 - **Relocation without config files:** `relocate` checkpoints WAL (`PRAGMA wal_checkpoint(TRUNCATE)`) and rewrites `AlbumRoots.identifier`, `specificPath`, and `caseSensitivity` via pure CLI flags supporting Linux and macOS (`networkshareid:?mountpath=...`, `volumeid:?uuid=...`, `volumeid:?path=...`).
+- **Album-level moves & renames:** `album move` and `album rename` relocate entire **Album** subtrees via `O(1)` directory rename with full **Operation Journal** undo support.
+- **Chunked, resumable scanning:** `scan` commits in 250-item chunks with throttled stderr progress (`--progress auto|always|never`) so `SIGINT`/`SIGTERM` resumes cleanly.
 - **CLI contract:** Compact human table default, `--json` and `--ndjson` structured outputs, `--dry-run` on all mutating commands, multi-ID positional args + `--ids-from-stdin` + JSON `--manifest` for batch `rename`/`move`.
 
 ## Testing Decisions
@@ -85,7 +87,7 @@ Build `digikam-cli`, a standalone, single-binary Rust CLI (compilable as a stati
 - **Narrow external-process seam:** Abstract only the optional `exiftool` fallback boundary so fallback routing, timeout/error handling, and `--no-exiftool`/`--exiftool-only` behavior are deterministically testable without requiring `exiftool` on `PATH`, complemented by an opt-in live `exiftool` integration test when `exiftool` is installed.
 - **Modules covered through the seams:** Schema initialization & trigger cascades, `uniqueHash` v3 parity (including files < 100 KiB, 100–225 KiB, and > 225 KiB), incremental/resumable `scan` (`--media`, `--full-rescan`, `--prune-missing`, sidecar mtime precedence), `relocate` (WAL checkpoint + `AlbumRoots` rewrite), `backup` + `doctor`, all `query`/`albums`/`tags`/`stats` filters, batch `tag`/`rate`/`label`/`caption`, `.oplog.jsonl` `history` + `undo` round-trips, and pre-flight + compensating rollback behavior of batch `move`/`rename`.
 - **Desktop digiKam compatibility gate:** Manual/CI smoke test opening a `digikam-cli`-generated `digikam4.db` in real desktop digiKam to verify zero unexpected rescans and intact albums, tags, ratings, pick/color labels, GPS, and EXIF metadata.
-- **Prior art:** Greenfield repository; no existing tests yet. Reference behavior and parity vectors are verified against the cloned `digikam/` source tree in the parent workspace.
+- **Prior art:** Reference behavior and parity vectors are verified against digiKam's upstream source tree (`core/data/database/dbconfig.xml.cmake.in`, `dimg_metadata.cpp`, `collectionscanner_scan.cpp`, `itemscanner.cpp`).
 
 ## Out of Scope
 

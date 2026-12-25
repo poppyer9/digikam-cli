@@ -41,13 +41,14 @@ Global flags: `--db <path>` (or `DIGIKAM_DB`), `--json`, `--ndjson`, `--quiet`.
 
 ### Lifecycle
 - `init <db-path>` — Create an empty schema v17 `digikam4.db` using digiKam's exact SQLite tables, indexes, triggers (`insert_tagstree`, `move_tagstree`, `delete_tagstree`, `delete_image`, `delete_album`, `delete_tag`, `delete_albumroot`), and seed `_Digikam_Internal_Tags_` + `Settings` (`DBVersion=17`, `DBVersionRequired=16`).
-- `scan <root-path>` — Add or incrementally scan a **Collection Root**:
+- `scan <root-path>` — Add or incrementally scan a **Collection Root** (250-item chunked commits, `SIGINT`/`SIGTERM` resumable):
   - `--media photos|videos|all` (default `all`)
   - `--full-rescan` (ignore `(modificationDate, fileSize)` skip cache)
   - `--no-exiftool` / `--exiftool-only` (default: native Rust fast-path + optional `exiftool -stay_open` fallback)
   - `--prune-missing` (default: mark missing files `status = 3` `Obsolete`, matching digiKam's `CollectionScanner`)
   - `--ignore <glob>` / `--include-hidden` (default ignores dotfiles/dirs, `.dtrash/`, `@eaDir/`, `.@__thumb/`, `.DS_Store`, `Thumbs.db`)
   - `--jobs <n>` (worker concurrency)
+  - `--progress auto|always|never` (throttled stderr progress reporting)
 - `relocate` — Prepare `digikam4.db` for another machine:
   - Checkpoints WAL (`PRAGMA wal_checkpoint(TRUNCATE)`).
   - Rewrites `AlbumRoots.identifier`, `specificPath`, and `caseSensitivity` via pure CLI flags:
@@ -73,6 +74,7 @@ Global flags: `--db <path>` (or `DIGIKAM_DB`), `--json`, `--ndjson`, `--quiet`.
 ### Mutate — Disk + Catalog (All Support Batch + `--dry-run`, No Hard Delete)
 - `move --to <album-path> [IDs...]` — Move one or many **Items** (and paired `.xmp` **Sidecars** if present) to target **Album** on disk and update `Images.album` atomically. Creating/moving to a `Trash` folder serves as soft-delete.
 - `rename <id> <new-name>` / `rename --manifest <file|->` — Rename a single **Item** or batch-rename many **Items** from a JSON manifest (`[{"id": 101, "name": "2025-05-01_tokyo_001.jpg"}, ...]`), moving paired `.xmp` **Sidecars** alongside.
+- `album move <album-path> --to <dest> [--root <id>] [--create-parents]` / `album rename <album-path> <new-name> [--root <id>]` — Relocate or rename an entire **Album** subtree via `O(1)` directory rename with **Operation Journal** undo support.
 
 ### Agent Batching Contract
 All item-mutating commands (`tag add/remove`, `rate`, `label`, `caption`, `move`, `rename`) support:
@@ -86,8 +88,8 @@ All item-mutating commands (`tag add/remove`, `rate`, `label`, `caption`, `move`
 
 ## 4. digiKam v17 Compatibility Rules
 
-Derived directly from digiKam source (`digikam/`):
-- **DDL & Triggers:** Extracted from `digikam/core/data/database/dbconfig.xml.cmake.in` (SQLite section, schema v17).
+Derived directly from upstream digiKam source:
+- **DDL & Triggers:** Extracted from `core/data/database/dbconfig.xml.cmake.in` (SQLite section, schema v17).
 - **Content Fingerprint (`uniqueHash` v3):** MD5 hex digest of first `100 KiB` + up to `5` evenly spaced `25 KiB` blocks across the remainder of the file (`dimg_metadata.cpp:518-647`), paired with `fileSize`.
 - **Rescan Avoidance:** `CollectionScanner` skips rescanning when `Images.modificationDate` (UTC ISO-8601) equals `max(file_mtime, sidecar_mtime)` and `Images.fileSize` matches disk (`collectionscanner_scan.cpp:889-970`, `itemscanner.cpp:138-150`).
 - **Internal Tags:** Pick labels and color labels are stored in `ImageTags` referencing `_Digikam_Internal_Tags_` child tags, not as columns on `Images`.
