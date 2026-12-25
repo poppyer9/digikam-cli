@@ -42,9 +42,28 @@ digikam-cli undo --last --dry-run
 - **Single static binary, ~15–30 MB RAM:** Compiles to a zero-dependency `x86_64-unknown-linux-musl` binary with bundled SQLite (`rusqlite`) — suitable for 4 GB RAM TrueNAS / ZFS appliances without Qt, KDE, Docker, or Perl dependencies.
 - **Native Rust parsers + optional `exiftool`:** Parses JPEG, TIFF, PNG, HEIF/AVIF, MP4/MOV, and `.xmp` natively across worker threads (`--jobs`), with optional persistent `exiftool -stay_open` fallback for proprietary RAW or obscure formats (`--no-exiftool` / `--exiftool-only`).
 
-### Build & Install
+### Install (Prebuilt Linux Binaries)
 
-Requires Rust (Edition 2021; MSRV 1.88+ for bundled SQLite).
+Download the latest static Linux binary (`x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl`) from [GitHub Releases](https://github.com/poppyer9/digikam-cli/releases) — zero runtime dependencies (ideal for TrueNAS / headless Linux):
+
+```bash
+VERSION=v0.1.0
+TARGET=x86_64-unknown-linux-musl # or aarch64-unknown-linux-musl
+ARCHIVE="digikam-cli-${VERSION}-${TARGET}.tar.gz"
+BASE_URL="https://github.com/poppyer9/digikam-cli/releases/download/${VERSION}"
+
+curl -fsSLO "${BASE_URL}/${ARCHIVE}"
+curl -fsSLO "${BASE_URL}/SHA256SUMS.txt"
+grep " ${ARCHIVE}$" SHA256SUMS.txt | sha256sum -c -
+
+tar -xzf "${ARCHIVE}"
+install -m 0755 "digikam-cli-${VERSION}-${TARGET}/digikam-cli" /usr/local/bin/digikam-cli
+digikam-cli --version
+```
+
+### Build from Source
+
+Requires Rust (Edition 2021; MSRV 1.88+ for bundled SQLite). Use this for macOS or custom targets:
 
 ```bash
 # Native release build or local install
